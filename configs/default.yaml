@@ -3,7 +3,8 @@ camera:
   pixel_format: BayerRG8
   fps_cap: 25
   trigger:
-    mode: "On"
+    # Free-run untuk S6/R3; hardware trigger (Modbus PLC) diaktifkan di S7.
+    mode: "Off"
     source: Software
     activation: RisingEdge
     delay_us: 10

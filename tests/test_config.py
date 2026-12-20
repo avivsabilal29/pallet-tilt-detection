@@ -24,7 +24,7 @@ def test_load_default_config():
     cfg = load_config(DEFAULT_PATH)
     assert cfg.camera.pixel_format == "BayerRG8"
     assert cfg.camera.fps_cap == 25.0
-    assert cfg.camera.trigger.mode == "On"
+    assert cfg.camera.trigger.mode == "Off"
     assert cfg.camera.trigger.source == "Software"
     assert cfg.camera.trigger.activation == "RisingEdge"
     assert cfg.camera.trigger.delay_us == 10.0
