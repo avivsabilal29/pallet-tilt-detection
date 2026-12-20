@@ -114,6 +114,45 @@ def test_seqlock_reader_during_write(tmp_path):
         assert int(reader.read().seq) == 11
 
 
+def test_result_health_header_roundtrip(tmp_path):
+    path = tmp_path / "result.shm"
+    reader = shm.ShmResultReader(path)
+    assert reader.read_health() is None
+    with shm.ShmResultWriter(path) as writer:
+        defaults = reader.read_health()
+        assert defaults is not None
+        assert defaults["state_name"] == "RUNNING"
+        assert defaults["missed"] == 0
+        assert defaults["deadline_misses"] == 0
+        assert defaults["writer_dropped"] == 0
+        assert defaults["ring_depth"] == 0
+        assert defaults["writer_queue"] == 0
+
+        writer.write_health(
+            state=shm.RESULT_STATE_DEGRADED,
+            missed=2,
+            deadline_misses=1,
+            writer_dropped=4,
+            ring_depth=2,
+            writer_queue=5,
+        )
+        health = reader.read_health()
+        assert health is not None
+        assert health["state"] == shm.RESULT_STATE_DEGRADED
+        assert health["state_name"] == "DEGRADED"
+        assert health["missed"] == 2
+        assert health["deadline_misses"] == 1
+        assert health["writer_dropped"] == 4
+        assert health["ring_depth"] == 2
+        assert health["writer_queue"] == 5
+    assert shm.RESULT_STATE_OFFSET == 20
+    assert shm.RESULT_MISSED_OFFSET == 24
+    assert shm.RESULT_DEADLINE_MISSES_OFFSET == 32
+    assert shm.RESULT_WRITER_DROPPED_OFFSET == 40
+    assert shm.RESULT_RING_DEPTH_OFFSET == 48
+    assert shm.RESULT_WRITER_QUEUE_OFFSET == 52
+
+
 def test_preview_slot_drop_oldest_and_heartbeat(tmp_path):
     path = tmp_path / "preview.shm"
     reader = shm.ShmPreviewReader(path)

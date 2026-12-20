@@ -109,3 +109,6 @@ def test_roi_crop_and_bgr_conversion():
     assert bgr.shape == (H, W, 3)
     gray = preprocess.to_gray(bayer, "BayerRG8")
     assert gray.shape == (H, W)
+    assert not np.shares_memory(bayer, gray)
+    mono = preprocess.to_gray(bayer, "Mono8")
+    assert np.shares_memory(bayer, mono)

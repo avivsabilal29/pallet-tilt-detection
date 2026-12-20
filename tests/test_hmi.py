@@ -250,6 +250,38 @@ def test_status_health_and_ws_pull_latest_without_accumulation(tmp_path):
             assert client.get("/status").json()["state"] == "RUNNING"
 
 
+def test_status_degraded_when_watchdog_degraded(tmp_path):
+    app, result_path, preview_path = _make_app(tmp_path)
+    with shm.ShmResultWriter(result_path) as result_writer, shm.ShmPreviewWriter(
+        preview_path
+    ) as preview_writer:
+        now = time.monotonic_ns()
+        _write_result(result_writer, 7, ts_capture_ns=now - 1_000_000, ts_decision_ns=now)
+        preview_writer.write(7, now, _jpeg((1, 2, 3)))
+        result_writer.write_health(
+            state=shm.RESULT_STATE_DEGRADED,
+            missed=1,
+            deadline_misses=2,
+            writer_dropped=3,
+            ring_depth=0,
+            writer_queue=1,
+        )
+        with TestClient(app) as client:
+            status = client.get("/status").json()
+            assert status["state"] == "DEGRADED"
+            assert status["camera_connected"] is True
+            assert status["rt_state"] == "DEGRADED"
+            assert status["missed"] == 1
+            assert status["deadline_misses"] == 2
+            assert status["writer_dropped"] == 3
+            assert status["ring_depth"] == 0
+            assert status["writer_queue"] == 1
+
+            health = client.get("/health")
+            assert health.status_code == 200
+            assert health.json()["rt_state"] == "DEGRADED"
+
+
 def test_mjpeg_backup_streams_jpeg(tmp_path):
     app, _, preview_path = _make_app(tmp_path)
     jpeg = _jpeg((99, 88, 77))

@@ -78,6 +78,8 @@ class RtConfig:
     deadline_ms: float
     cpu_capture: int
     cpu_geometry: int
+    writer_queue_depth: int
+    frame_timeout_ms: float
 
 
 @dataclass(frozen=True)
@@ -276,11 +278,21 @@ def _parse_rt(raw: Any) -> RtConfig:
     cpu_geometry = _as_int(_get(rt, "cpu_geometry", "rt"), "rt.cpu_geometry")
     if cpu_capture < 0 or cpu_geometry < 0:
         raise ConfigError("rt.cpu_capture dan rt.cpu_geometry harus >= 0")
+    writer_queue_depth = _as_int(
+        _get(rt, "writer_queue_depth", "rt"), "rt.writer_queue_depth"
+    )
+    if writer_queue_depth < 1:
+        raise ConfigError("rt.writer_queue_depth harus >= 1")
+    frame_timeout_ms = _as_float(_get(rt, "frame_timeout_ms", "rt"), "rt.frame_timeout_ms")
+    if frame_timeout_ms <= 0:
+        raise ConfigError("rt.frame_timeout_ms harus > 0")
     return RtConfig(
         ring_depth=ring_depth,
         deadline_ms=deadline_ms,
         cpu_capture=cpu_capture,
         cpu_geometry=cpu_geometry,
+        writer_queue_depth=writer_queue_depth,
+        frame_timeout_ms=frame_timeout_ms,
     )
 
 

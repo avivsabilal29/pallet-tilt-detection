@@ -6,6 +6,7 @@ import ctypes
 import mmap
 import os
 import struct
+import threading
 import time
 from pathlib import Path
 from typing import NamedTuple
@@ -21,6 +22,19 @@ RESULT_VERSION_OFFSET = 4
 RESULT_ACTIVE_SLOT_OFFSET = 8
 RESULT_SEQLOCK0_OFFSET = 12
 RESULT_SEQLOCK1_OFFSET = 16
+RESULT_STATE_OFFSET = 20
+RESULT_MISSED_OFFSET = 24
+RESULT_DEADLINE_MISSES_OFFSET = 32
+RESULT_WRITER_DROPPED_OFFSET = 40
+RESULT_RING_DEPTH_OFFSET = 48
+RESULT_WRITER_QUEUE_OFFSET = 52
+
+RESULT_STATE_RUNNING = 0
+RESULT_STATE_DEGRADED = 1
+RESULT_STATE_NAMES = {
+    RESULT_STATE_RUNNING: "RUNNING",
+    RESULT_STATE_DEGRADED: "DEGRADED",
+}
 
 
 class FrameResultV1(ctypes.Structure):
@@ -117,6 +131,7 @@ class ShmResultWriter:
         self._reset()
         self._active = 0
         self._seq_locks = [0, 0]
+        self._health_lock = threading.Lock()
 
     def _reset(self) -> None:
         self._mm[:RESULT_SHM_SIZE] = b"\x00" * RESULT_SHM_SIZE
@@ -138,6 +153,36 @@ class ShmResultWriter:
         self._seq_locks[slot] = even
         self._active = slot
         struct.pack_into("<I", self._mm, RESULT_ACTIVE_SLOT_OFFSET, slot)
+
+    def write_health(
+        self,
+        *,
+        state: int = RESULT_STATE_RUNNING,
+        missed: int = 0,
+        deadline_misses: int = 0,
+        writer_dropped: int = 0,
+        ring_depth: int = 0,
+        writer_queue: int = 0,
+    ) -> None:
+        with self._health_lock:
+            struct.pack_into("<I", self._mm, RESULT_STATE_OFFSET, int(state) & 0xFFFFFFFF)
+            struct.pack_into("<Q", self._mm, RESULT_MISSED_OFFSET, int(missed) & 0xFFFFFFFFFFFFFFFF)
+            struct.pack_into(
+                "<Q",
+                self._mm,
+                RESULT_DEADLINE_MISSES_OFFSET,
+                int(deadline_misses) & 0xFFFFFFFFFFFFFFFF,
+            )
+            struct.pack_into(
+                "<Q",
+                self._mm,
+                RESULT_WRITER_DROPPED_OFFSET,
+                int(writer_dropped) & 0xFFFFFFFFFFFFFFFF,
+            )
+            struct.pack_into("<I", self._mm, RESULT_RING_DEPTH_OFFSET, int(ring_depth) & 0xFFFFFFFF)
+            struct.pack_into(
+                "<I", self._mm, RESULT_WRITER_QUEUE_OFFSET, int(writer_queue) & 0xFFFFFFFF
+            )
 
     def set_active_slot_for_test(self, slot: int) -> None:
         """Hanya untuk test kontrak; menandai slot seolah sedang ditulis (kunci ganjil)."""
@@ -208,6 +253,40 @@ class ShmResultReader:
         finally:
             os.close(fd)
 
+    def read_health(self) -> dict | None:
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            if os.fstat(fd).st_size < RESULT_SHM_SIZE:
+                return None
+            with mmap.mmap(fd, RESULT_SHM_SIZE, access=mmap.ACCESS_READ) as mm:
+                magic = struct.unpack_from("<I", mm, RESULT_MAGIC_OFFSET)[0]
+                layout = struct.unpack_from("<I", mm, RESULT_VERSION_OFFSET)[0]
+                if magic != RESULT_MAGIC or layout != FRAME_RESULT_VERSION:
+                    return None
+                state = struct.unpack_from("<I", mm, RESULT_STATE_OFFSET)[0]
+                return {
+                    "state": int(state),
+                    "state_name": RESULT_STATE_NAMES.get(int(state), "UNKNOWN"),
+                    "missed": int(struct.unpack_from("<Q", mm, RESULT_MISSED_OFFSET)[0]),
+                    "deadline_misses": int(
+                        struct.unpack_from("<Q", mm, RESULT_DEADLINE_MISSES_OFFSET)[0]
+                    ),
+                    "writer_dropped": int(
+                        struct.unpack_from("<Q", mm, RESULT_WRITER_DROPPED_OFFSET)[0]
+                    ),
+                    "ring_depth": int(struct.unpack_from("<I", mm, RESULT_RING_DEPTH_OFFSET)[0]),
+                    "writer_queue": int(
+                        struct.unpack_from("<I", mm, RESULT_WRITER_QUEUE_OFFSET)[0]
+                    ),
+                }
+        except (OSError, ValueError):
+            return None
+        finally:
+            os.close(fd)
+
     def read(self, timeout_ms: float = 0.0, retry_delay_s: float = 0.001) -> FrameResultV1 | None:
         deadline = time.monotonic() + max(0.0, float(timeout_ms)) / 1000.0
         while True:
@@ -233,30 +312,33 @@ class ShmPreviewWriter:
         struct.pack_into("<I", self._mm, PREVIEW_MAGIC_OFFSET, PREVIEW_MAGIC)
         struct.pack_into("<I", self._mm, PREVIEW_VERSION_OFFSET, PREVIEW_LAYOUT_VERSION)
         self._lock = 0
+        self._write_lock = threading.Lock()
         self.touch_heartbeat()
 
     def touch_heartbeat(self) -> None:
-        struct.pack_into(
-            "<Q", self._mm, PREVIEW_HEARTBEAT_NS_OFFSET, time.monotonic_ns()
-        )
+        with self._write_lock:
+            struct.pack_into(
+                "<Q", self._mm, PREVIEW_HEARTBEAT_NS_OFFSET, time.monotonic_ns()
+            )
 
     def write(self, seq: int, ts_ns: int, jpeg: bytes) -> None:
         payload = bytes(jpeg)
         if len(payload) > PREVIEW_JPEG_MAX:
             raise ValueError(f"JPEG {len(payload)} byte melebihi batas {PREVIEW_JPEG_MAX}")
-        odd = (self._lock + 1) & 0xFFFFFFFF
-        if odd % 2 == 0:
-            odd = (odd + 1) & 0xFFFFFFFF
-        struct.pack_into("<I", self._mm, PREVIEW_SEQLOCK_OFFSET, odd)
-        struct.pack_into("<Q", self._mm, PREVIEW_SEQ_OFFSET, int(seq) & 0xFFFFFFFFFFFFFFFF)
-        struct.pack_into("<Q", self._mm, PREVIEW_TS_NS_OFFSET, int(ts_ns) & 0xFFFFFFFFFFFFFFFF)
-        start = PREVIEW_HEADER_SIZE
-        self._mm[start : start + len(payload)] = payload
-        struct.pack_into("<I", self._mm, PREVIEW_LENGTH_OFFSET, len(payload))
-        struct.pack_into("<Q", self._mm, PREVIEW_HEARTBEAT_NS_OFFSET, time.monotonic_ns())
-        even = (odd + 1) & 0xFFFFFFFF
-        struct.pack_into("<I", self._mm, PREVIEW_SEQLOCK_OFFSET, even)
-        self._lock = even
+        with self._write_lock:
+            odd = (self._lock + 1) & 0xFFFFFFFF
+            if odd % 2 == 0:
+                odd = (odd + 1) & 0xFFFFFFFF
+            struct.pack_into("<I", self._mm, PREVIEW_SEQLOCK_OFFSET, odd)
+            struct.pack_into("<Q", self._mm, PREVIEW_SEQ_OFFSET, int(seq) & 0xFFFFFFFFFFFFFFFF)
+            struct.pack_into("<Q", self._mm, PREVIEW_TS_NS_OFFSET, int(ts_ns) & 0xFFFFFFFFFFFFFFFF)
+            start = PREVIEW_HEADER_SIZE
+            self._mm[start : start + len(payload)] = payload
+            struct.pack_into("<I", self._mm, PREVIEW_LENGTH_OFFSET, len(payload))
+            struct.pack_into("<Q", self._mm, PREVIEW_HEARTBEAT_NS_OFFSET, time.monotonic_ns())
+            even = (odd + 1) & 0xFFFFFFFF
+            struct.pack_into("<I", self._mm, PREVIEW_SEQLOCK_OFFSET, even)
+            self._lock = even
 
     def close(self) -> None:
         try:

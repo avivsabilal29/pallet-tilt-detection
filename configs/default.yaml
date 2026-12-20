@@ -28,6 +28,8 @@ rt:
   deadline_ms: 40
   cpu_capture: 2
   cpu_geometry: 3
+  writer_queue_depth: 8
+  frame_timeout_ms: 2000
 
 hmi:
   port: 8080

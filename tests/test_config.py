@@ -42,6 +42,8 @@ def test_load_default_config():
     assert cfg.rt.ring_depth == 2
     assert cfg.rt.deadline_ms == 40.0
     assert (cfg.rt.cpu_capture, cfg.rt.cpu_geometry) == (2, 3)
+    assert cfg.rt.writer_queue_depth == 8
+    assert cfg.rt.frame_timeout_ms == 2000.0
     assert cfg.hmi.port == 8080
     assert cfg.hmi.pull_interval_ms == 66.0
     assert cfg.hmi.preview_size == (960, 600)
@@ -114,11 +116,13 @@ def test_missing_key(tmp_path):
 
 
 def test_invalid_rt_and_hmi(tmp_path):
-    def mutate_rt(data):
-        data["rt"]["ring_depth"] = 0
-
-    with pytest.raises(ConfigError):
-        _load_modified(tmp_path, mutate_rt)
+    for mutate_rt in (
+        lambda data: data["rt"].__setitem__("ring_depth", 0),
+        lambda data: data["rt"].__setitem__("writer_queue_depth", 0),
+        lambda data: data["rt"].__setitem__("frame_timeout_ms", 0),
+    ):
+        with pytest.raises(ConfigError):
+            _load_modified(tmp_path, mutate_rt)
 
     def mutate_port(data):
         data["hmi"]["port"] = 70000

@@ -1,0 +1,295 @@
+"""Test R1: watchdog, bounded queue, writer async, dan simulasi deadline rt_app."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from pallet_tilt import camera, shm
+from pallet_tilt.config import load_config
+from pallet_tilt.decision import Decision, REASON_FAILSAFE, Verdict
+from pallet_tilt.rt_app import (
+    AsyncWriter,
+    BoundedDropQueue,
+    Watchdog,
+    WriterJob,
+    build_frame_result,
+)
+
+DEFAULT_PATH = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+LOG_REQUIRED_KEYS = {
+    "timestamp",
+    "version",
+    "seq",
+    "ts_capture_ns",
+    "ts_decision_ns",
+    "tilt_deg",
+    "offset_x_px",
+    "offset_y_px",
+    "verdict",
+    "result",
+    "reason",
+    "reason_text",
+    "latency_ms",
+    "state",
+    "exposure_us",
+    "gain",
+    "roi",
+    "snapshot",
+}
+
+
+def test_bounded_drop_queue_drops_oldest():
+    queue = BoundedDropQueue(2)
+    assert queue.put(1) is False
+    assert queue.put(2) is False
+    assert queue.put(3) is True
+    assert queue.dropped == 1
+    assert queue.depth == 2
+    assert queue.get(0.1) == 2
+    assert queue.get(0.1) == 3
+    assert queue.get(0.01) is None
+    queue.close()
+
+
+def test_watchdog_deadline_degrades_and_recovers():
+    watchdog = Watchdog(deadline_ms=40.0, frame_timeout_ms=2000.0, recover_frames=3)
+    now = 1_000_000_000
+    assert watchdog.check_latency(19.0, now) is True
+    assert watchdog.state == "RUNNING"
+
+    assert watchdog.check_latency(40.1, now) is False
+    assert watchdog.degraded is True
+    assert watchdog.reason == "deadline"
+    assert watchdog.deadline_misses == 1
+    assert watchdog.state_code() == shm.RESULT_STATE_DEGRADED
+
+    assert watchdog.check_latency(10.0, now) is True
+    assert watchdog.degraded is True
+    assert watchdog.check_latency(10.0, now) is True
+    assert watchdog.degraded is True
+    assert watchdog.check_latency(10.0, now) is True
+    assert watchdog.degraded is False
+    assert watchdog.reason is None
+    assert watchdog.state_code() == shm.RESULT_STATE_RUNNING
+
+
+def test_watchdog_camera_stale_degrades_and_recovers():
+    watchdog = Watchdog(deadline_ms=40.0, frame_timeout_ms=2000.0, recover_frames=3)
+    now = 5_000_000_000
+    assert watchdog.check_stale(now, now - 100_000_000) is False
+    assert watchdog.degraded is False
+
+    assert watchdog.check_stale(now, now - 2_500_000_000) is True
+    assert watchdog.degraded is True
+    assert watchdog.reason == "camera_stale"
+    assert watchdog.check_stale(now, now - 100_000_000) is True
+
+    for _ in range(3):
+        watchdog.check_latency(10.0, now)
+    assert watchdog.state == "RUNNING"
+
+
+def test_build_frame_result_simulated_deadline_overrun():
+    cfg = load_config(DEFAULT_PATH)
+    thresholds = cfg.pipeline
+    ok = Decision(Verdict.OK, "OK", "dalam batas", 0.5, 1.0, -2.0)
+    watchdog = Watchdog(cfg.rt.deadline_ms, cfg.rt.frame_timeout_ms)
+    ts0 = 1_000_000_000
+
+    normal = build_frame_result(
+        seq=1,
+        ts_capture_ns=ts0,
+        ts_decision_ns=ts0 + 5_000_000,
+        decision_result=ok,
+        tilt_deg=0.5,
+        offset=(1.0, -2.0),
+        pipeline=thresholds,
+        watchdog=watchdog,
+    )
+    assert int(normal.verdict) == int(Verdict.OK)
+    assert watchdog.state == "RUNNING"
+
+    overrun = build_frame_result(
+        seq=2,
+        ts_capture_ns=ts0,
+        ts_decision_ns=ts0 + 60_000_000,
+        decision_result=ok,
+        tilt_deg=0.5,
+        offset=(1.0, -2.0),
+        pipeline=thresholds,
+        watchdog=watchdog,
+    )
+    assert int(overrun.verdict) == int(Verdict.FAILSAFE)
+    assert int(overrun.reason) == REASON_FAILSAFE
+    assert float(overrun.latency_ms) == pytest.approx(60.0)
+    assert watchdog.degraded is True
+    assert watchdog.deadline_misses == 1
+
+    for index in range(3):
+        recovered = build_frame_result(
+            seq=3 + index,
+            ts_capture_ns=ts0,
+            ts_decision_ns=ts0 + 5_000_000,
+            decision_result=ok,
+            tilt_deg=0.5,
+            offset=(1.0, -2.0),
+            pipeline=thresholds,
+            watchdog=watchdog,
+        )
+        assert int(recovered.verdict) == int(Verdict.OK)
+    assert watchdog.state == "RUNNING"
+
+
+def test_async_writer_logs_snapshot_and_preview(tmp_path):
+    cfg = load_config(DEFAULT_PATH)
+    preview_path = tmp_path / "preview.shm"
+    data_dir = tmp_path / "data"
+    queue = BoundedDropQueue(4)
+    preview_writer = shm.ShmPreviewWriter(preview_path)
+    writer = AsyncWriter(cfg, "BGR8", "top", data_dir, preview_writer, queue)
+    frame = np.full((1200, 1920, 3), 80, np.uint8)
+    now = time.monotonic_ns()
+
+    queue.put(
+        WriterJob(
+            seq=1,
+            ts_capture_ns=now - 20_000_000,
+            ts_decision_ns=now,
+            latency_ms=20.0,
+            verdict=int(Verdict.NG),
+            reason=1,
+            reason_text="tilt 2.00 deg > 1.00",
+            tilt_deg=2.0,
+            offset=(30.0, -5.0),
+            lines=((100, 100, 500, 120),),
+            bbox=(960.0, 600.0, 800.0, 400.0, 2.0),
+            frame=frame,
+            state="RUNNING",
+            exposure_us=38000.0,
+            gain=238,
+        )
+    )
+    queue.put(
+        WriterJob(
+            seq=2,
+            ts_capture_ns=now - 20_000_000,
+            ts_decision_ns=now,
+            latency_ms=20.0,
+            verdict=int(Verdict.OK),
+            reason=0,
+            reason_text="dalam batas",
+            tilt_deg=0.2,
+            offset=(1.0, 2.0),
+            lines=(),
+            bbox=None,
+            frame=frame,
+            state="RUNNING",
+            exposure_us=38000.0,
+            gain=238,
+        )
+    )
+    writer.start()
+    log_path = data_dir / "logs" / "detections.jsonl"
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        if log_path.exists() and len(log_path.read_text().splitlines()) >= 2:
+            break
+        time.sleep(0.05)
+    writer.stop(timeout=5.0)
+    queue.close()
+    preview_writer.close()
+
+    lines = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    assert len(lines) == 2
+    assert LOG_REQUIRED_KEYS.issubset(lines[0].keys())
+    ng_record, ok_record = lines
+    assert ng_record["result"] == "NG"
+    assert ng_record["verdict"] == int(Verdict.NG)
+    assert ng_record["snapshot"] is not None
+    snapshot = cv2.imread(ng_record["snapshot"], cv2.IMREAD_UNCHANGED)
+    assert snapshot is not None and snapshot.shape == (1200, 1920, 3)
+    assert ok_record["result"] == "OK"
+    assert ok_record["snapshot"] is None
+
+    preview = shm.ShmPreviewReader(preview_path).read()
+    assert preview is not None
+    assert preview.seq == 2
+    decoded = cv2.imdecode(np.frombuffer(preview.jpeg, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None and decoded.shape == (600, 960, 3)
+
+
+def test_rt_app_cli_camera_and_deadline_simulation(tmp_path):
+    pytest.importorskip("pypylon")
+    infos = camera.enumerate_devices(retries=2, delay=0.5)
+    if not infos:
+        pytest.skip("kamera GigE tidak terhubung")
+
+    result_path = tmp_path / "result.shm"
+    preview_path = tmp_path / "preview.shm"
+    data_dir = tmp_path / "data"
+    command = [
+        sys.executable,
+        "-m",
+        "pallet_tilt.rt_app",
+        "--config",
+        str(DEFAULT_PATH),
+        "--frames",
+        "5",
+        "--simulate-deadline-overrun-frame",
+        "2",
+        "--simulate-delay-ms",
+        "60",
+        "--data-dir",
+        str(data_dir),
+        "--result-path",
+        str(result_path),
+        "--preview-path",
+        str(preview_path),
+        "--retries",
+        "2",
+        "--delay",
+        "0.5",
+        "--timeout-ms",
+        "3000",
+    ]
+    run = subprocess.run(command, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "rt: mlockall ok" in run.stdout
+    assert "rt: gc.freeze ok" in run.stdout
+    assert "thread capture: cpu=2 SCHED_FIFO 90" in run.stdout
+    assert "thread geometry: cpu=3 SCHED_FIFO 80" in run.stdout
+
+    log_path = data_dir / "logs" / "detections.jsonl"
+    lines = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+    assert [line["seq"] for line in lines] == [1, 2, 3, 4, 5]
+    assert LOG_REQUIRED_KEYS.issubset(lines[0].keys())
+    assert lines[1]["verdict"] == int(Verdict.FAILSAFE)
+    assert lines[1]["result"] == "FAILSAFE"
+    assert lines[1]["reason"] == REASON_FAILSAFE
+    assert lines[1]["latency_ms"] >= 60.0
+    assert lines[1]["state"] == "DEGRADED"
+    assert lines[4]["state"] == "RUNNING"
+    assert lines[1]["snapshot"] is not None
+
+    latest = shm.ShmResultReader(result_path).read()
+    assert latest is not None and int(latest.seq) == 5
+    health = shm.ShmResultReader(result_path).read_health()
+    assert health is not None
+    assert health["state_name"] == "RUNNING"
+    assert health["deadline_misses"] == 1
+    assert health["missed"] == 0
+    assert health["ring_depth"] == 0
+    assert health["writer_queue"] == 0
+
+    preview = shm.ShmPreviewReader(preview_path).read()
+    assert preview is not None and preview.seq == 5
+    decoded = cv2.imdecode(np.frombuffer(preview.jpeg, np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None and decoded.shape == (600, 960, 3)

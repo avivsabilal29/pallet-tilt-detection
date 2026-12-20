@@ -24,10 +24,10 @@ def crop_roi(frame: np.ndarray, roi) -> np.ndarray:
 
 def to_gray(frame: np.ndarray, pixel_format: str = "BayerRG8") -> np.ndarray:
     """Konversi frame 2D atau 3D ke satu kanal uint8."""
-    if frame.ndim == 2:
-        return frame
     if pixel_format == "BayerRG8":
         return cv2.cvtColor(frame, cv2.COLOR_BayerRG2GRAY)
+    if frame.ndim == 2:
+        return frame
     if pixel_format in ("BGR", "BGR8"):
         return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     if pixel_format == "Mono8":
@@ -60,7 +60,7 @@ def threshold_mask(
     open_ksize: int = 15,
 ) -> np.ndarray:
     """Mask biner objek terang dengan morphology close lalu open."""
-    mask = (gray > threshold).astype(np.uint8) * 255
+    _, mask = cv2.threshold(gray, int(threshold), 255, cv2.THRESH_BINARY)
     if close_ksize > 0:
         mask = cv2.morphologyEx(
             mask, cv2.MORPH_CLOSE, np.ones((close_ksize, close_ksize), np.uint8)

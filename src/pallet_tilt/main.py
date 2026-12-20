@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import argparse
-import math
 import sys
-import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -14,9 +12,9 @@ import cv2
 import numpy as np
 
 from . import camera as camera_mod
-from . import detect, geometry, overlay, preprocess, shm
+from . import detect, geometry, overlay, preprocess
 from .config import Config, ConfigError, PipelineConfig, load_config
-from .decision import Decision, Verdict, evaluate, reason_code
+from .decision import Decision, Verdict, evaluate
 from .detect import ObjectDetection, TiltDetection
 from .logging_store import DetectionLogger
 
@@ -27,7 +25,7 @@ class AnalysisResult:
     tilt: TiltDetection
     obj: ObjectDetection | None
     offset: tuple[float, float] | None
-    overlay: np.ndarray
+    overlay: np.ndarray | None
     roi: tuple[int, int, int, int]
 
 
@@ -36,8 +34,9 @@ def analyze_frame(
     pixel_format: str,
     pipeline: PipelineConfig,
     roi_name: str = "top",
+    draw_overlay_image: bool = True,
 ) -> AnalysisResult:
-    """Jalankan preprocess, deteksi, geometri, decision, dan overlay untuk satu frame."""
+    """Jalankan preprocess, deteksi, geometri, decision, dan overlay opsional."""
     roi = pipeline.roi_top if roi_name == "top" else pipeline.roi_side
     roi_frame = preprocess.crop_roi(frame, roi)
     gray = preprocess.to_gray(roi_frame, pixel_format)
@@ -55,14 +54,16 @@ def analyze_frame(
         if obj is not None
         else None
     )
-    overlay_img = overlay.draw_overlay(
-        preprocess.to_bgr(roi_frame, pixel_format),
-        verdict=decision_result.verdict,
-        tilt_deg=tilt.tilt_deg,
-        offset=offset,
-        lines=tilt.lines,
-        bbox=bbox,
-    )
+    overlay_img = None
+    if draw_overlay_image:
+        overlay_img = overlay.draw_overlay(
+            preprocess.to_bgr(roi_frame, pixel_format),
+            verdict=decision_result.verdict,
+            tilt_deg=tilt.tilt_deg,
+            offset=offset,
+            lines=tilt.lines,
+            bbox=bbox,
+        )
     return AnalysisResult(
         decision=decision_result,
         tilt=tilt,
@@ -209,129 +210,6 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
-def _frame_result_for(
-    analysis: AnalysisResult,
-    seq: int,
-    ts_capture_ns: int,
-    ts_decision_ns: int,
-    pipeline: PipelineConfig,
-) -> shm.FrameResultV1:
-    decision_result = analysis.decision
-    tilt = (
-        float(decision_result.tilt_deg)
-        if decision_result.tilt_deg is not None
-        else float("nan")
-    )
-    offset_x = (
-        float(decision_result.offset_x_px)
-        if decision_result.offset_x_px is not None
-        else float("nan")
-    )
-    offset_y = (
-        float(decision_result.offset_y_px)
-        if decision_result.offset_y_px is not None
-        else float("nan")
-    )
-    return shm.FrameResultV1(
-        version=shm.FRAME_RESULT_VERSION,
-        seq=int(seq),
-        ts_capture_ns=int(ts_capture_ns),
-        ts_decision_ns=int(ts_decision_ns),
-        tilt_deg=tilt,
-        offset_x_px=offset_x,
-        offset_y_px=offset_y,
-        verdict=int(decision_result.verdict),
-        reason=int(reason_code(decision_result, pipeline)),
-        latency_ms=float(ts_decision_ns - ts_capture_ns) / 1e6,
-    )
-
-
-def cmd_rt(args: argparse.Namespace) -> int:
-    """Loop RT referensi: kamera, pipeline, tulis FrameResult v1 dan preview JPEG."""
-    cfg = load_config(args.config)
-    result_path = args.result_path or shm.result_path_from_env()
-    preview_path = args.preview_path or shm.preview_path_from_env()
-    writer_result = shm.ShmResultWriter(result_path)
-    writer_preview = shm.ShmPreviewWriter(preview_path)
-    seq = 0
-    processed = 0
-    print(
-        f"rt: start result={result_path} preview={preview_path} "
-        f"max_frames={args.frames}",
-        flush=True,
-    )
-    try:
-        while args.frames <= 0 or processed < args.frames:
-            writer_preview.touch_heartbeat()
-            cam = None
-            try:
-                cam = camera_mod.open_camera(retries=args.retries, delay=args.delay)
-                settings = camera_mod.apply_runtime_locks(cam, cfg)
-                camera_mod.start_grabbing(cam)
-                print(
-                    f"rt: camera ready exposure_us={settings.get('exposure_us')} "
-                    f"gain={settings.get('gain')} "
-                    f"trigger={settings.get('trigger_mode')}/{settings.get('trigger_source')}",
-                    flush=True,
-                )
-                camera_mod.trigger_software(cam)
-                frame = camera_mod.retrieve_one(cam, timeout_ms=args.timeout_ms)
-                ts_capture_ns = time.monotonic_ns()
-                while args.frames <= 0 or processed < args.frames:
-                    seq += 1
-                    # Overlap eksposur frame berikutnya dengan pipeline frame sekarang.
-                    camera_mod.trigger_software(cam)
-                    analysis = analyze_frame(
-                        frame,
-                        cfg.camera.pixel_format,
-                        cfg.pipeline,
-                        roi_name=args.roi,
-                    )
-                    ts_decision_ns = time.monotonic_ns()
-                    writer_result.write(
-                        _frame_result_for(
-                            analysis, seq, ts_capture_ns, ts_decision_ns, cfg.pipeline
-                        )
-                    )
-                    preview_ts_ns = time.monotonic_ns()
-                    width, height = cfg.hmi.preview_size
-                    preview_img = cv2.resize(
-                        analysis.overlay,
-                        (int(width), int(height)),
-                        interpolation=cv2.INTER_AREA,
-                    )
-                    ok, buffer = cv2.imencode(
-                        ".jpg",
-                        preview_img,
-                        [cv2.IMWRITE_JPEG_QUALITY, int(cfg.hmi.jpeg_quality)],
-                    )
-                    if ok:
-                        writer_preview.write(seq, preview_ts_ns, buffer.tobytes())
-                    processed += 1
-                    if args.frames > 0 and processed >= args.frames:
-                        break
-                    frame = camera_mod.retrieve_one(cam, timeout_ms=args.timeout_ms)
-                    ts_capture_ns = time.monotonic_ns()
-            except (camera_mod.CameraError, camera_mod.CameraTimeout) as exc:
-                print(
-                    f"rt: camera error: {exc}; reconnect in {args.reconnect_delay:.1f}s",
-                    flush=True,
-                )
-                writer_preview.touch_heartbeat()
-                time.sleep(max(0.1, float(args.reconnect_delay)))
-            finally:
-                if cam is not None:
-                    camera_mod.close_camera(cam)
-        print(f"rt: selesai frames={processed} seq={seq}", flush=True)
-        return 0
-    except KeyboardInterrupt:
-        print("rt: dihentikan", flush=True)
-        return 0
-    finally:
-        writer_result.close()
-        writer_preview.close()
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m pallet_tilt.main",
@@ -361,17 +239,6 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--seq", type=int, default=1)
     analyze.set_defaults(func=cmd_analyze)
 
-    rt = sub.add_parser("rt", help="loop RT: capture, analisis, shared memory, preview JPEG")
-    rt.add_argument("--config", default=None)
-    rt.add_argument("--roi", choices=("top", "side"), default="top")
-    rt.add_argument("--frames", type=int, default=0, help="0 = tanpa batas")
-    rt.add_argument("--timeout-ms", type=int, default=1500)
-    rt.add_argument("--retries", type=int, default=5)
-    rt.add_argument("--delay", type=float, default=1.0)
-    rt.add_argument("--reconnect-delay", type=float, default=2.0)
-    rt.add_argument("--result-path", default=None)
-    rt.add_argument("--preview-path", default=None)
-    rt.set_defaults(func=cmd_rt)
     return parser
 
 

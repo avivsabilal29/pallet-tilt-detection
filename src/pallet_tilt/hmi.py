@@ -75,7 +75,9 @@ class HmiContext:
 
 def _collect(ctx: HmiContext) -> dict:
     now_ns = time.monotonic_ns()
-    result = shm.ShmResultReader(ctx.result_path).read()
+    result_reader = shm.ShmResultReader(ctx.result_path)
+    result = result_reader.read()
+    health = result_reader.read_health()
     preview_reader = shm.ShmPreviewReader(ctx.preview_path)
     preview = preview_reader.read()
     heartbeat_ns = preview.heartbeat_ns if preview is not None else preview_reader.heartbeat_ns()
@@ -89,15 +91,18 @@ def _collect(ctx: HmiContext) -> dict:
         age_ns = now_ns - int(result.ts_decision_ns)
         frame_age_s = max(0.0, age_ns / 1e9)
         frame_fresh = age_ns <= int(ctx.frame_timeout_s * 1e9) and age_ns >= int(-1e9)
-    if frame_fresh:
-        state = "RUNNING"
-    elif rt_alive:
+    rt_degraded = bool(health and int(health["state"]) == shm.RESULT_STATE_DEGRADED)
+    if not rt_alive:
+        state = "NO_DATA"
+    elif rt_degraded or not frame_fresh:
         state = "DEGRADED"
     else:
-        state = "NO_DATA"
+        state = "RUNNING"
     return {
         "now_ns": now_ns,
         "result": result,
+        "health": health,
+        "rt_degraded": rt_degraded,
         "preview": preview,
         "heartbeat_ns": heartbeat_ns,
         "rt_alive": rt_alive,
@@ -134,6 +139,7 @@ def _status_dict(ctx: HmiContext) -> dict:
         timestamp = ts_wall.isoformat(timespec="milliseconds")
 
     fps = ctx.fps_tracker.update(seq, now_ns)
+    health = data["health"] or {}
     return {
         "tilt_deg": tilt_deg,
         "offset_px": offset_px,
@@ -146,6 +152,12 @@ def _status_dict(ctx: HmiContext) -> dict:
         "latency_ms": latency_ms,
         "age_ms": None if frame_age_s is None else round(frame_age_s * 1000.0, 1),
         "rt_alive": bool(data["rt_alive"]),
+        "rt_state": health.get("state_name"),
+        "missed": health.get("missed"),
+        "deadline_misses": health.get("deadline_misses"),
+        "writer_dropped": health.get("writer_dropped"),
+        "ring_depth": health.get("ring_depth"),
+        "writer_queue": health.get("writer_queue"),
     }
 
 
@@ -336,6 +348,7 @@ def create_app(
             "rt_alive": bool(data["rt_alive"]),
             "camera_connected": bool(data["frame_fresh"]),
             "state": data["state"],
+            "rt_state": (data["health"] or {}).get("state_name"),
             "age_ms": age_ms,
             "seq": int(result.seq) if result is not None else None,
         }
