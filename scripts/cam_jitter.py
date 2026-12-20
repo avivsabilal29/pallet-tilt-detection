@@ -142,6 +142,16 @@ def set_value(camera, name: str, value) -> bool:
         return False
 
 
+def grab_succeeded(result) -> bool:
+    """Return True only for a valid grab result; null-timeout results raise."""
+    if result is None:
+        return False
+    try:
+        return bool(result.GrabSucceeded())
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     factory, infos = enumerate_with_retry(args.retries, args.delay)
@@ -217,11 +227,11 @@ def main(argv: list[str] | None = None) -> int:
         before_stats = read_stats(iface)
         camera.StartGrabbing(pylon.GrabStrategy_OneByOne)
 
-        # warmup: buang frame awal
+        # warmup: buang frame awal; hasil null saat timeout bukan error
         warm_end = time.monotonic() + max(0.0, args.warmup)
         while time.monotonic() < warm_end:
             with camera.RetrieveResult(2000, pylon.TimeoutHandling_Return) as result:
-                if result is not None and result.GrabSucceeded():
+                if result is not None and grab_succeeded(result):
                     pass
 
         t_start = time.monotonic()
@@ -231,7 +241,12 @@ def main(argv: list[str] | None = None) -> int:
                 if result is None:
                     timeouts += 1
                     continue
-                if not result.GrabSucceeded():
+                try:
+                    succeeded = result.GrabSucceeded()
+                except Exception:
+                    timeouts += 1
+                    continue
+                if not succeeded:
                     failed += 1
                     continue
                 ts = time.monotonic()
