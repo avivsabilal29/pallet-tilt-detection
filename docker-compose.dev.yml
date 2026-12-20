@@ -1,0 +1,28 @@
+services:
+  pallet-tilt:
+    build:
+      context: .
+      target: dev
+    image: pallet-tilt:dev
+    container_name: pallet-tilt-dev
+    command: ["/app/docker/dev.sh"]
+    volumes:
+      - ./src:/app/src
+      - ./tests:/app/tests
+      - ./docker:/app/docker
+      - ./scripts:/app/scripts:ro
+      - ./configs:/app/configs
+      - ./data:/app/data
+    environment:
+      DEV_MODE: "1"
+      DEV_LOOP_INTERVAL: "5"
+    develop:
+      watch:
+        # Source dan config sudah masuk lewat bind mount (edit langsung terlihat).
+        # Watch di sini untuk rebuild image saat Dockerfile atau dependency berubah.
+        - action: rebuild
+          path: Dockerfile
+        - action: rebuild
+          path: requirements.lock.txt
+        - action: rebuild
+          path: requirements-dev.txt

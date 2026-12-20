@@ -1,0 +1,35 @@
+services:
+  pallet-tilt:
+    build:
+      context: .
+      target: runtime
+    image: pallet-tilt:1.0.0
+    container_name: pallet-tilt
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - SYS_NICE
+      - IPC_LOCK
+    ulimits:
+      rtprio: 99
+      memlock: -1
+    cpuset: "0-3"
+    volumes:
+      - ./configs:/app/configs:ro
+      - ./data:/app/data
+    environment:
+      CAMERA_SUBNET_IP: "172.16.2.10/24"
+      CAMERA_IFACE_MAC: "${CAMERA_IFACE_MAC:-00:e0:4c:68:12:97}"
+      CAMERA_AUTO_NET: "1"
+      APP_PORT: "8080"
+      APP_CONFIG: "/app/configs/default.yaml"
+      RT_CPU_CAPTURE: "2"
+      RT_CPU_GEOMETRY: "3"
+      HMI_CPU: "0-1"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-m", "pallet_tilt.probe", "--quick", "--retries", "1"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 20s
