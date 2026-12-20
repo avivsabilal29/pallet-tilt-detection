@@ -226,7 +226,14 @@ def retrieve_one(camera, timeout_ms: int = 1500) -> np.ndarray:
     with camera.RetrieveResult(int(timeout_ms), pylon.TimeoutHandling_Return) as result:
         if result is None:
             raise CameraTimeout(f"tidak ada frame dalam {timeout_ms} ms")
-        if not result.GrabSucceeded():
+        try:
+            succeeded = bool(result.GrabSucceeded())
+        except Exception as exc:
+            text = str(exc)
+            if "No grab result data" in text or "NULL pointer" in text:
+                raise CameraTimeout(f"tidak ada frame dalam {timeout_ms} ms") from exc
+            raise CameraError(f"grab gagal: {type(exc).__name__}: {exc}") from exc
+        if not succeeded:
             raise CameraError(
                 f"grab gagal: code={result.ErrorCode} desc={result.ErrorDescription}"
             )

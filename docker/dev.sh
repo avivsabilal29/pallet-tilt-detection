@@ -21,7 +21,11 @@ trap 'cleanup; exit 0' INT TERM
 trap cleanup EXIT
 
 start_rt() {
-  python -m pallet_tilt.rt_app --config "${APP_CONFIG}" &
+  local args=(--config "${APP_CONFIG}")
+  if [ -n "${RT_FAULT_CONTROL_FILE:-}" ]; then
+    args+=(--fault-control-file "${RT_FAULT_CONTROL_FILE}")
+  fi
+  python -m pallet_tilt.rt_app "${args[@]}" &
   RT_PID=$!
 }
 

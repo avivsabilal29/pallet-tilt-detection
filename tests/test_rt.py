@@ -18,6 +18,7 @@ from pallet_tilt.decision import Decision, REASON_FAILSAFE, Verdict
 from pallet_tilt.rt_app import (
     AsyncWriter,
     BoundedDropQueue,
+    FaultState,
     Watchdog,
     WriterJob,
     build_frame_result,
@@ -293,3 +294,40 @@ def test_rt_app_cli_camera_and_deadline_simulation(tmp_path):
     assert preview is not None and preview.seq == 5
     decoded = cv2.imdecode(np.frombuffer(preview.jpeg, np.uint8), cv2.IMREAD_COLOR)
     assert decoded is not None and decoded.shape == (600, 960, 3)
+
+
+def test_fault_state_camera_request_and_writer_stall():
+    state = FaultState()
+    assert state.take_camera() is None
+    request = {"kind": "camera_loss", "duration_ms": 2500}
+    state.submit_camera(request)
+    assert state.take_camera() == request
+    assert state.take_camera() is None
+    state.set_writer_stall_until(time.monotonic_ns() + 150_000_000)
+    remaining = state.writer_stall_remaining_ns()
+    assert 0 < remaining <= 150_000_000
+    state.set_writer_stall_until(0)
+    assert state.writer_stall_remaining_ns() == 0
+
+
+class _NullGrabResult:
+    def GrabSucceeded(self):
+        raise RuntimeError("No grab result data is referenced. Cannot access NULL pointer.")
+
+
+class _FakeRetrieveContext:
+    def __enter__(self):
+        return _NullGrabResult()
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeCamera:
+    def RetrieveResult(self, timeout_ms, timeout_handling):
+        return _FakeRetrieveContext()
+
+
+def test_camera_retrieve_null_pointer_maps_to_timeout():
+    with pytest.raises(camera.CameraTimeout):
+        camera.retrieve_one(_FakeCamera(), timeout_ms=10)

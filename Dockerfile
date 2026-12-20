@@ -18,6 +18,7 @@ FROM base AS dev
 RUN pip install --no-cache-dir -r /app/requirements-dev.txt
 COPY src/ /app/src/
 COPY tests/ /app/tests/
+COPY scripts/ /app/scripts/
 COPY docker/ /app/docker/
 RUN chmod +x /app/docker/*.sh
 ENV APP_CONFIG=/app/configs/default.yaml
@@ -27,6 +28,7 @@ CMD ["/app/docker/dev.sh"]
 FROM base AS runtime
 COPY src/ /app/src/
 COPY configs/ /app/configs/
+COPY scripts/ /app/scripts/
 COPY docker/ /app/docker/
 RUN chmod +x /app/docker/*.sh
 ENV APP_CONFIG=/app/configs/default.yaml

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
+import json
 import os
 import signal
 import sys
@@ -139,6 +140,33 @@ class Watchdog:
         return self.degraded
 
 
+class FaultState:
+    """Kanal fault injection R2 (control file) ke capture dan writer thread."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._camera_request: dict[str, Any] | None = None
+        self._writer_stall_until_ns = 0
+
+    def submit_camera(self, request: dict[str, Any]) -> None:
+        with self._lock:
+            self._camera_request = dict(request)
+
+    def take_camera(self) -> dict[str, Any] | None:
+        with self._lock:
+            request = self._camera_request
+            self._camera_request = None
+            return request
+
+    def set_writer_stall_until(self, until_ns: int) -> None:
+        with self._lock:
+            self._writer_stall_until_ns = int(until_ns)
+
+    def writer_stall_remaining_ns(self) -> int:
+        with self._lock:
+            return max(0, int(self._writer_stall_until_ns) - time.monotonic_ns())
+
+
 @dataclass
 class WriterJob:
     seq: int
@@ -255,6 +283,7 @@ class AsyncWriter:
         queue: BoundedDropQueue,
         logger: DetectionLogger | None = None,
         cpu: int = 0,
+        fault_state: FaultState | None = None,
     ):
         self.config = config
         self.roi = config.pipeline.roi_top if roi_name == "top" else config.pipeline.roi_side
@@ -266,6 +295,7 @@ class AsyncWriter:
         self.preview_writer = preview_writer
         self.queue = queue
         self.cpu = cpu
+        self.fault_state = fault_state
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, name="writer", daemon=True)
         self.logged = 0
@@ -286,6 +316,10 @@ class AsyncWriter:
             job = self.queue.get(timeout=0.1)
             if job is None:
                 continue
+            if self.fault_state is not None:
+                remaining_ns = self.fault_state.writer_stall_remaining_ns()
+                if remaining_ns > 0:
+                    time.sleep(min(remaining_ns / 1e9, 0.2))
             self._safe_process(job)
         while True:
             job = self.queue.get(timeout=0.0)
@@ -381,6 +415,7 @@ def capture_loop(
     ring: BoundedDropQueue,
     stats: RunStats,
     stop_event: threading.Event,
+    fault_state: FaultState | None = None,
 ) -> None:
     configure_thread(config.rt.cpu_capture, 90, "capture")
     seq = 0
@@ -401,16 +436,50 @@ def capture_loop(
             frame = camera_mod.retrieve_one(cam, timeout_ms=args.timeout_ms)
             ts_capture_ns = time.monotonic_ns()
             while not stop_event.is_set():
-                camera_mod.trigger_software(cam)
                 seq += 1
                 stats.captured_seq = seq
                 stats.last_capture_ns = ts_capture_ns
                 ring.put((seq, ts_capture_ns, frame))
+                if fault_state is not None:
+                    request = fault_state.take_camera()
+                    if request is not None:
+                        kind = str(request.get("kind"))
+                        if kind == "camera_loss":
+                            duration_ms = max(0.0, float(request.get("duration_ms", 3000.0)))
+                            print(
+                                f"rt: FAULT camera_loss frame={seq} duration_ms={duration_ms:.0f}",
+                                flush=True,
+                            )
+                            camera_mod.close_camera(cam)
+                            cam = None
+                            stop_event.wait(duration_ms / 1000.0)
+                            raise camera_mod.CameraError(
+                                f"simulated camera loss {duration_ms:.0f} ms"
+                            )
+                        if kind == "camera_timeout":
+                            timeout_ms = int(request.get("timeout_ms", args.timeout_ms))
+                            print(
+                                f"rt: FAULT camera_timeout frame={seq} timeout_ms={timeout_ms}",
+                                flush=True,
+                            )
+                            camera_mod.retrieve_one(cam, timeout_ms=timeout_ms)
+                            raise camera_mod.CameraError(
+                                "simulated camera timeout returned frame"
+                            )
+                        print(f"rt: FAULT tidak dikenal: {kind}", flush=True)
+                camera_mod.trigger_software(cam)
                 frame = camera_mod.retrieve_one(cam, timeout_ms=args.timeout_ms)
                 ts_capture_ns = time.monotonic_ns()
         except (camera_mod.CameraError, camera_mod.CameraTimeout) as exc:
             print(
                 f"rt: camera error: {exc}; reconnect in {args.reconnect_delay:.1f}s",
+                flush=True,
+            )
+            stop_event.wait(max(0.1, float(args.reconnect_delay)))
+        except Exception as exc:
+            print(
+                f"rt: camera error tak terduga: {type(exc).__name__}: {exc}; "
+                f"reconnect in {args.reconnect_delay:.1f}s",
                 flush=True,
             )
             stop_event.wait(max(0.1, float(args.reconnect_delay)))
@@ -525,6 +594,58 @@ def watchdog_loop(
         stop_event.wait(0.1)
 
 
+def fault_control_loop(
+    control_path: str,
+    fault_state: FaultState,
+    stop_event: threading.Event,
+) -> None:
+    """Poll file JSON perintah fault R2; perintah dengan id sama diabaikan."""
+    configure_thread(0, None, "fault-control")
+    path = Path(control_path)
+    last_id: str | None = None
+    try:
+        if path.exists():
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                last_id = existing.get("id")
+    except (OSError, ValueError):
+        last_id = None
+    while not stop_event.is_set():
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    command_id = data.get("id")
+                    if command_id != last_id:
+                        last_id = command_id
+                        kind = str(data.get("kind", ""))
+                        if kind in ("camera_loss", "camera_timeout"):
+                            fault_state.submit_camera(data)
+                            print(
+                                f"rt: FAULT queued {kind} id={command_id} "
+                                f"duration_ms={data.get('duration_ms')} "
+                                f"timeout_ms={data.get('timeout_ms')}",
+                                flush=True,
+                            )
+                        elif kind == "writer_stall":
+                            duration_ms = max(0.0, float(data.get("duration_ms", 3000.0)))
+                            until_ns = time.monotonic_ns() + int(duration_ms * 1e6)
+                            fault_state.set_writer_stall_until(until_ns)
+                            print(
+                                f"rt: FAULT writer_stall duration_ms={duration_ms:.0f} "
+                                f"id={command_id}",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                f"rt: FAULT tidak dikenal: {kind!r} id={command_id}",
+                                flush=True,
+                            )
+        except (OSError, ValueError, TypeError):
+            pass
+        stop_event.wait(0.25)
+
+
 def run_rt(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     data_dir = Path(args.data_dir) if args.data_dir else Path(config.data.dir)
@@ -549,6 +670,7 @@ def run_rt(args: argparse.Namespace) -> int:
     )
     stats = RunStats()
     logger = DetectionLogger(data_dir, config.data.log_file, config.data.snapshot_dir)
+    fault_state = FaultState() if args.fault_control_file else None
     writer = AsyncWriter(
         config,
         config.camera.pixel_format,
@@ -557,6 +679,7 @@ def run_rt(args: argparse.Namespace) -> int:
         preview_writer,
         writer_queue,
         logger=logger,
+        fault_state=fault_state,
     )
     stop_event = threading.Event()
     writer_result.write_health(state=shm.RESULT_STATE_RUNNING)
@@ -579,7 +702,7 @@ def run_rt(args: argparse.Namespace) -> int:
     writer.start()
     capture_thread = threading.Thread(
         target=capture_loop,
-        args=(config, args, ring, stats, stop_event),
+        args=(config, args, ring, stats, stop_event, fault_state),
         name="capture",
         daemon=True,
     )
@@ -598,6 +721,16 @@ def run_rt(args: argparse.Namespace) -> int:
     capture_thread.start()
     geometry_thread.start()
     watchdog_thread.start()
+    fault_thread = None
+    if fault_state is not None and args.fault_control_file:
+        print(f"rt: fault control file {args.fault_control_file}", flush=True)
+        fault_thread = threading.Thread(
+            target=fault_control_loop,
+            args=(args.fault_control_file, fault_state, stop_event),
+            name="fault-control",
+            daemon=True,
+        )
+        fault_thread.start()
 
     try:
         if args.frames <= 0 and args.duration_s > 0:
@@ -614,6 +747,8 @@ def run_rt(args: argparse.Namespace) -> int:
     capture_thread.join(timeout=4.0)
     geometry_thread.join(timeout=4.0)
     watchdog_thread.join(timeout=2.0)
+    if fault_thread is not None:
+        fault_thread.join(timeout=1.0)
     ring.close()
     writer_queue.close()
     writer.stop(timeout=5.0)
@@ -649,6 +784,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reconnect-delay", type=float, default=2.0)
     parser.add_argument("--simulate-deadline-overrun-frame", type=int, default=0)
     parser.add_argument("--simulate-delay-ms", type=float, default=0.0)
+    parser.add_argument(
+        "--fault-control-file",
+        default=None,
+        help="file JSON perintah fault R2 (camera_loss, camera_timeout, writer_stall)",
+    )
     return parser
 
 

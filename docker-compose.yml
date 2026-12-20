@@ -23,9 +23,10 @@ services:
       CAMERA_AUTO_NET: "1"
       APP_PORT: "${APP_PORT:-8080}"
       APP_CONFIG: "${APP_CONFIG:-/app/configs/default.yaml}"
-      RT_CPU_CAPTURE: "2"
-      RT_CPU_GEOMETRY: "3"
-      HMI_CPU: "0-1"
+      RT_CPU_CAPTURE: "${RT_CPU_CAPTURE:-2}"
+      RT_CPU_GEOMETRY: "${RT_CPU_GEOMETRY:-3}"
+      HMI_CPU: "${HMI_CPU:-0-1}"
+      RT_FAULT_CONTROL_FILE: "${RT_FAULT_CONTROL_FILE:-}"
     restart: unless-stopped
     healthcheck:
       test:
