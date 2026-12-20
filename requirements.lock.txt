@@ -2,6 +2,7 @@
 pypylon==26.10
 numpy==2.4.6
 opencv-python-headless==5.1.0.95
+PyYAML==6.0.5
 fastapi==0.133.1
 uvicorn==0.54.0
 pydantic==2.14.1

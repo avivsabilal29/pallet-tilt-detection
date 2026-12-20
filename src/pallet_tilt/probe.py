@@ -56,6 +56,11 @@ def grab_one(infos: list, timeout_ms: int) -> bool:
             pass
         camera.Open()
         opened = True
+        # probe selalu mode free-run: jangan biarkan TriggerMode On dari sesi lain
+        try:
+            camera.TriggerMode.Value = "Off"
+        except Exception:
+            pass
         print(
             f"opened: {camera.DeviceInfo.ModelName} interface: {camera.DeviceInfo.Interface}",
             flush=True,

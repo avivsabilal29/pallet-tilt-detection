@@ -177,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
             mtu = mtu_path.read_text().strip() if mtu_path.exists() else "?"
             print(f"iface: {iface} mtu={mtu}", flush=True)
 
+        set_value(camera, "TriggerMode", "Off")
         set_value(camera, "AcquisitionFrameRateEnable", True)
         set_value(camera, "AcquisitionFrameRateAbs", float(args.fps))
         if args.auto_exposure:

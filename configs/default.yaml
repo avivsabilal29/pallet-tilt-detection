@@ -1,0 +1,40 @@
+# Konfigurasi default pallet-tilt (S2). Threshold masih provisional (Q6).
+camera:
+  pixel_format: BayerRG8
+  fps_cap: 25
+  trigger:
+    mode: "On"
+    source: Software
+    activation: RisingEdge
+    delay_us: 10
+  commissioning:
+    auto_target_value: 110
+    exposure_us_range: [200, 38000]
+    gain_max: 360
+    profile: GainMinimum
+  runtime_locks:
+    exposure_us: 38000.0
+    gain_raw: 238
+    white_balance: "Off"
+
+pipeline:
+  roi_top: [0, 0, 1920, 1200]
+  roi_side: [0, 0, 1920, 1200]
+  max_tilt_deg: 1.0
+  max_offset_px: 20.0
+
+rt:
+  ring_depth: 2
+  deadline_ms: 40
+  cpu_capture: 2
+  cpu_geometry: 3
+
+hmi:
+  port: 8080
+  pull_interval_ms: 66
+  preview_size: [960, 600]
+
+data:
+  dir: /app/data
+  log_file: logs/detections.jsonl
+  snapshot_dir: snapshots
