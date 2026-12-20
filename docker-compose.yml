@@ -20,7 +20,7 @@ services:
     environment:
       CAMERA_SUBNET_IP: "172.16.2.10/24"
       CAMERA_IFACE_MAC: "${CAMERA_IFACE_MAC:-00:e0:4c:68:12:97}"
-      CAMERA_AUTO_NET: "1"
+      CAMERA_AUTO_NET: "${CAMERA_AUTO_NET:-1}"
       APP_PORT: "${APP_PORT:-8080}"
       APP_CONFIG: "${APP_CONFIG:-/app/configs/default.yaml}"
       RT_CPU_CAPTURE: "${RT_CPU_CAPTURE:-2}"
