@@ -85,6 +85,7 @@ class HmiConfig:
     port: int
     pull_interval_ms: float
     preview_size: tuple[int, int]
+    jpeg_quality: int
 
 
 @dataclass(frozen=True)
@@ -294,7 +295,18 @@ def _parse_hmi(raw: Any) -> HmiConfig:
     preview = _as_int_pair(_get(hmi, "preview_size", "hmi"), "hmi.preview_size")
     if preview[0] <= 0 or preview[1] <= 0:
         raise ConfigError("hmi.preview_size harus dua nilai > 0")
-    return HmiConfig(port=port, pull_interval_ms=pull_ms, preview_size=preview)
+    if "jpeg_quality" in hmi:
+        jpeg_quality = _as_int(hmi["jpeg_quality"], "hmi.jpeg_quality")
+    else:
+        jpeg_quality = 80
+    if not (1 <= jpeg_quality <= 100):
+        raise ConfigError("hmi.jpeg_quality harus 1..100")
+    return HmiConfig(
+        port=port,
+        pull_interval_ms=pull_ms,
+        preview_size=preview,
+        jpeg_quality=jpeg_quality,
+    )
 
 
 def _parse_data(raw: Any) -> DataConfig:

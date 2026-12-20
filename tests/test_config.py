@@ -45,6 +45,7 @@ def test_load_default_config():
     assert cfg.hmi.port == 8080
     assert cfg.hmi.pull_interval_ms == 66.0
     assert cfg.hmi.preview_size == (960, 600)
+    assert cfg.hmi.jpeg_quality == 80
     assert cfg.data.dir == "/app/data"
     assert cfg.data.log_file == "logs/detections.jsonl"
     assert cfg.data.snapshot_dir == "snapshots"
@@ -124,6 +125,15 @@ def test_invalid_rt_and_hmi(tmp_path):
 
     with pytest.raises(ConfigError):
         _load_modified(tmp_path, mutate_port)
+
+
+def test_invalid_jpeg_quality(tmp_path):
+    for bad in (0, 101):
+        def mutate(data, bad=bad):
+            data["hmi"]["jpeg_quality"] = bad
+
+        with pytest.raises(ConfigError):
+            _load_modified(tmp_path, mutate)
 
 
 def test_missing_file(tmp_path):

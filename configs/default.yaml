@@ -33,6 +33,7 @@ hmi:
   port: 8080
   pull_interval_ms: 66
   preview_size: [960, 600]
+  jpeg_quality: 80
 
 data:
   dir: /app/data

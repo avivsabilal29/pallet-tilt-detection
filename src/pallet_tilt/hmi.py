@@ -1,0 +1,395 @@
+"""HMI web FastAPI: halaman status, WebSocket pull, MJPEG cadangan, /status, /health."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import struct
+import time
+from collections import deque
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
+from . import shm
+from .config import Config, load_config
+
+VERDICT_NAMES = {0: "OK", 1: "NG", 2: "NO_DETECTION", 3: "FAILSAFE"}
+
+
+class FpsTracker:
+    """Perkiraan fps dari kenaikan seq pada jendela waktu singkat."""
+
+    def __init__(self, window_s: float = 2.0):
+        self.window_s = float(window_s)
+        self.samples: deque[tuple[int, int]] = deque()
+        self._last_seq: int | None = None
+        self._last_fps = 0.0
+
+    def update(self, seq: int | None, now_ns: int) -> float:
+        if seq is None:
+            return 0.0
+        seq = int(seq)
+        if self._last_seq is not None and seq < self._last_seq:
+            self.samples.clear()
+        if seq == self._last_seq and self.samples:
+            return self._last_fps
+        self._last_seq = seq
+        self.samples.append((now_ns, seq))
+        cutoff = now_ns - int(self.window_s * 1e9)
+        while self.samples and self.samples[0][0] < cutoff:
+            self.samples.popleft()
+        if len(self.samples) < 2:
+            self._last_fps = 0.0
+            return 0.0
+        t0, s0 = self.samples[0]
+        t1, s1 = self.samples[-1]
+        dt = (t1 - t0) / 1e9
+        self._last_fps = max(0.0, (s1 - s0) / dt) if dt > 0 else 0.0
+        return self._last_fps
+
+    @property
+    def last_fps(self) -> float:
+        return self._last_fps
+
+
+@dataclass
+class HmiContext:
+    config_path: str | None = None
+    config: Config | None = None
+    result_path: str | Path = shm.DEFAULT_RESULT_PATH
+    preview_path: str | Path = shm.DEFAULT_PREVIEW_PATH
+    frame_timeout_s: float = 5.0
+    heartbeat_timeout_s: float = 5.0
+    fps_tracker: FpsTracker = field(default_factory=FpsTracker)
+
+    def get_config(self) -> Config:
+        if self.config is None:
+            self.config = load_config(self.config_path)
+        return self.config
+
+
+def _collect(ctx: HmiContext) -> dict:
+    now_ns = time.monotonic_ns()
+    result = shm.ShmResultReader(ctx.result_path).read()
+    preview_reader = shm.ShmPreviewReader(ctx.preview_path)
+    preview = preview_reader.read()
+    heartbeat_ns = preview.heartbeat_ns if preview is not None else preview_reader.heartbeat_ns()
+    rt_alive = (
+        heartbeat_ns is not None
+        and 0 <= now_ns - heartbeat_ns <= int(ctx.heartbeat_timeout_s * 1e9)
+    )
+    frame_age_s = None
+    frame_fresh = False
+    if result is not None:
+        age_ns = now_ns - int(result.ts_decision_ns)
+        frame_age_s = max(0.0, age_ns / 1e9)
+        frame_fresh = age_ns <= int(ctx.frame_timeout_s * 1e9) and age_ns >= int(-1e9)
+    if frame_fresh:
+        state = "RUNNING"
+    elif rt_alive:
+        state = "DEGRADED"
+    else:
+        state = "NO_DATA"
+    return {
+        "now_ns": now_ns,
+        "result": result,
+        "preview": preview,
+        "heartbeat_ns": heartbeat_ns,
+        "rt_alive": rt_alive,
+        "frame_age_s": frame_age_s,
+        "frame_fresh": frame_fresh,
+        "state": state,
+    }
+
+
+def _status_dict(ctx: HmiContext) -> dict:
+    data = _collect(ctx)
+    now_ns = data["now_ns"]
+    result = data["result"]
+    frame_age_s = data["frame_age_s"]
+
+    tilt_deg = None
+    offset_px = None
+    result_name = None
+    timestamp = None
+    seq = None
+    latency_ms = None
+    if result is not None:
+        seq = int(result.seq)
+        latency_ms = round(float(result.latency_ms), 2)
+        tilt_deg = None if math.isnan(result.tilt_deg) else round(float(result.tilt_deg), 3)
+        if not (math.isnan(result.offset_x_px) or math.isnan(result.offset_y_px)):
+            offset_px = [
+                round(float(result.offset_x_px), 2),
+                round(float(result.offset_y_px), 2),
+            ]
+        result_name = VERDICT_NAMES.get(int(result.verdict), "UNKNOWN")
+        age_s = max(0.0, (now_ns - int(result.ts_decision_ns)) / 1e9)
+        ts_wall = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        timestamp = ts_wall.isoformat(timespec="milliseconds")
+
+    fps = ctx.fps_tracker.update(seq, now_ns)
+    return {
+        "tilt_deg": tilt_deg,
+        "offset_px": offset_px,
+        "result": result_name,
+        "fps": round(fps, 1),
+        "timestamp": timestamp,
+        "camera_connected": bool(data["frame_fresh"]),
+        "state": data["state"],
+        "seq": seq,
+        "latency_ms": latency_ms,
+        "age_ms": None if frame_age_s is None else round(frame_age_s * 1000.0, 1),
+        "rt_alive": bool(data["rt_alive"]),
+    }
+
+
+async def _wait_preview(path: str | Path, timeout_ms: float = 250.0) -> shm.PreviewFrame | None:
+    reader = shm.ShmPreviewReader(path)
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        frame = reader.read()
+        if frame is not None:
+            return frame
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(0.005)
+
+
+async def _fps_sampler(ctx: HmiContext) -> None:
+    """Sampel seq di latar belakang agar /status punya fps walau client jarang memanggil."""
+    reader = shm.ShmResultReader(ctx.result_path)
+    while True:
+        result = reader.read()
+        if result is not None:
+            ctx.fps_tracker.update(int(result.seq), time.monotonic_ns())
+        await asyncio.sleep(0.1)
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pallet Tilt HMI</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: #1c1c1c; }
+  header h1 { font-size: 18px; margin: 0; }
+  #state-badge { padding: 2px 10px; border-radius: 10px; background: #555; font-size: 13px; }
+  #state-badge.RUNNING { background: #1b7f3a; }
+  #state-badge.DEGRADED { background: #b26a00; }
+  #state-badge.NO_DATA { background: #8a1f1f; }
+  main { padding: 16px; display: grid; gap: 12px; max-width: 1000px; }
+  #stream { width: 100%; max-width: 960px; aspect-ratio: 16 / 10; background: #000; border: 1px solid #333; }
+  pre { background: #1a1a1a; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Pallet Tilt HMI</h1>
+  <span id="state-badge">...</span>
+</header>
+<main>
+  <video id="stream" autoplay muted playsinline></video>
+  <canvas id="frame-buffer" width="960" height="600" hidden></canvas>
+  <pre id="status">memuat status...</pre>
+  <p>Cadangan MJPEG: <a href="/mjpeg">/mjpeg</a> | Status JSON: <a href="/status">/status</a> | Health: <a href="/health">/health</a></p>
+</main>
+<script>
+(() => {
+  const video = document.getElementById('stream');
+  const canvas = document.getElementById('frame-buffer');
+  const ctx = canvas.getContext('2d');
+  const statusEl = document.getElementById('status');
+  const badge = document.getElementById('state-badge');
+
+  function ensureStream() {
+    if (!video.srcObject) {
+      try {
+        video.srcObject = canvas.captureStream(15);
+        video.play().catch(() => {});
+      } catch (err) {}
+    }
+  }
+
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws');
+  ws.binaryType = 'arraybuffer';
+  let pending = false;
+  let lastSeq = 0;
+  let received = 0;
+
+  function requestFrame() {
+    if (ws.readyState === WebSocket.OPEN && !pending) {
+      pending = true;
+      ws.send(new Uint8Array([0x6e]));
+    }
+  }
+
+  ws.onopen = () => {
+    requestFrame();
+    setInterval(requestFrame, 66);
+  };
+  ws.onclose = () => {
+    pending = false;
+    setTimeout(() => location.reload(), 2000);
+  };
+  ws.onmessage = async (ev) => {
+    pending = false;
+    const bytes = new Uint8Array(ev.data);
+    if (bytes.length <= 16) return;
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const seq = Number(dv.getBigUint64(0, false));
+    const ts = Number(dv.getBigUint64(8, false));
+    if (seq === lastSeq) return;
+    lastSeq = seq;
+    const blob = new Blob([bytes.slice(16)], { type: 'image/jpeg' });
+    try {
+      const bitmap = await createImageBitmap(blob);
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      if (bitmap.close) bitmap.close();
+      ensureStream();
+      received += 1;
+    } catch (err) {}
+  };
+
+  async function refreshStatus() {
+    try {
+      const res = await fetch('/status');
+      const data = await res.json();
+      data.client_frames = received;
+      statusEl.textContent = JSON.stringify(data, null, 2);
+      badge.textContent = data.state || '?';
+      badge.className = data.state || '';
+    } catch (err) {
+      statusEl.textContent = 'status error: ' + err;
+    }
+  }
+
+  refreshStatus();
+  setInterval(refreshStatus, 1000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def create_app(
+    config: Config | None = None,
+    config_path: str | None = None,
+    result_path: str | Path | None = None,
+    preview_path: str | Path | None = None,
+    frame_timeout_s: float = 5.0,
+    heartbeat_timeout_s: float = 5.0,
+) -> FastAPI:
+    """Buat app FastAPI; path shared memory bisa di-override untuk test."""
+    ctx = HmiContext(
+        config_path=config_path if config_path is not None else None,
+        config=config,
+        result_path=result_path or shm.result_path_from_env(),
+        preview_path=preview_path or shm.preview_path_from_env(),
+        frame_timeout_s=frame_timeout_s,
+        heartbeat_timeout_s=heartbeat_timeout_s,
+    )
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        task = asyncio.create_task(_fps_sampler(application.state.ctx))
+        try:
+            yield
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    app = FastAPI(title="pallet-tilt HMI", version="1.0.0", lifespan=lifespan)
+    app.state.ctx = ctx
+
+    @app.get("/", response_class=HTMLResponse)
+    async def home() -> HTMLResponse:
+        return HTMLResponse(INDEX_HTML)
+
+    @app.get("/status")
+    async def status() -> dict:
+        return _status_dict(app.state.ctx)
+
+    @app.get("/health")
+    async def health() -> JSONResponse:
+        data = _collect(app.state.ctx)
+        healthy = bool(data["rt_alive"] and data["frame_fresh"])
+        result = data["result"]
+        age_ms = (
+            None
+            if data["frame_age_s"] is None
+            else round(data["frame_age_s"] * 1000.0, 1)
+        )
+        payload = {
+            "status": "ok" if healthy else "degraded",
+            "rt_alive": bool(data["rt_alive"]),
+            "camera_connected": bool(data["frame_fresh"]),
+            "state": data["state"],
+            "age_ms": age_ms,
+            "seq": int(result.seq) if result is not None else None,
+        }
+        return JSONResponse(status_code=200 if healthy else 503, content=payload)
+
+    @app.websocket("/ws")
+    async def ws_pull(websocket: WebSocket) -> None:
+        await websocket.accept()
+        ctx_inner: HmiContext = app.state.ctx
+        try:
+            while True:
+                await websocket.receive()
+                preview = await _wait_preview(ctx_inner.preview_path)
+                if preview is None:
+                    await websocket.send_bytes(struct.pack(">QQ", 0, 0))
+                else:
+                    ctx_inner.fps_tracker.update(preview.seq, time.monotonic_ns())
+                    await websocket.send_bytes(
+                        struct.pack(">QQ", preview.seq, preview.ts_ns) + preview.jpeg
+                    )
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            return
+
+    @app.get("/mjpeg")
+    async def mjpeg() -> StreamingResponse:
+        ctx_inner: HmiContext = app.state.ctx
+        interval_s = max(0.001, ctx_inner.get_config().hmi.pull_interval_ms / 1000.0)
+
+        async def frames():
+            reader = shm.ShmPreviewReader(ctx_inner.preview_path)
+            try:
+                while True:
+                    preview = reader.read()
+                    if preview is not None and preview.jpeg:
+                        header = (
+                            b"--frame\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            b"Content-Length: "
+                            + str(len(preview.jpeg)).encode()
+                            + b"\r\n\r\n"
+                        )
+                        yield header + preview.jpeg + b"\r\n"
+                    await asyncio.sleep(interval_s)
+            except asyncio.CancelledError:
+                return
+
+        return StreamingResponse(
+            frames(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
+    return app
+
+
+app = create_app()

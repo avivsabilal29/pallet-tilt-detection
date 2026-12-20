@@ -14,6 +14,14 @@ class Verdict(IntEnum):
     FAILSAFE = 3
 
 
+REASON_NONE = 0
+REASON_TILT = 1 << 0
+REASON_OFFSET_X = 1 << 1
+REASON_OFFSET_Y = 1 << 2
+REASON_NO_DETECTION = 1 << 3
+REASON_FAILSAFE = 1 << 4
+
+
 @dataclass(frozen=True)
 class Decision:
     verdict: Verdict
@@ -80,3 +88,22 @@ def evaluate(
     if reasons:
         return Decision(Verdict.NG, "NG", "; ".join(reasons), tilt, dx, dy)
     return Decision(Verdict.OK, "OK", "dalam batas", tilt, dx, dy)
+
+
+def reason_code(decision: Decision, thresholds) -> int:
+    """Kode alasan u16 untuk kontrak FrameResult v1 (bitmask)."""
+    if decision.verdict is Verdict.FAILSAFE:
+        return REASON_FAILSAFE
+    if decision.verdict is Verdict.NO_DETECTION:
+        return REASON_NO_DETECTION
+    if decision.verdict is not Verdict.NG:
+        return REASON_NONE
+    max_tilt, max_offset = _read_thresholds(thresholds)
+    code = 0
+    if decision.tilt_deg is not None and abs(decision.tilt_deg) > max_tilt:
+        code |= REASON_TILT
+    if decision.offset_x_px is not None and abs(decision.offset_x_px) > max_offset:
+        code |= REASON_OFFSET_X
+    if decision.offset_y_px is not None and abs(decision.offset_y_px) > max_offset:
+        code |= REASON_OFFSET_Y
+    return code

@@ -32,4 +32,4 @@ RUN chmod +x /app/docker/*.sh
 ENV APP_CONFIG=/app/configs/default.yaml
 EXPOSE 8080
 ENTRYPOINT ["/app/docker/entrypoint.sh"]
-CMD ["python", "-m", "pallet_tilt.probe", "--quick"]
+CMD ["/app/docker/start.sh"]

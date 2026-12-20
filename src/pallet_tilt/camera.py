@@ -215,10 +215,14 @@ def _needs_software_trigger(camera) -> bool:
         return False
 
 
-def grab_one(camera, timeout_ms: int = 1500) -> np.ndarray:
-    """Kirim software trigger bila perlu lalu ambil satu frame (copy)."""
+def trigger_software(camera) -> None:
+    """Kirim software trigger bila kamera dikonfigurasi TriggerMode=On, Source=Software."""
     if _needs_software_trigger(camera):
         camera.TriggerSoftware.Execute()
+
+
+def retrieve_one(camera, timeout_ms: int = 1500) -> np.ndarray:
+    """Ambil satu frame hasil grab/trigger (copy)."""
     with camera.RetrieveResult(int(timeout_ms), pylon.TimeoutHandling_Return) as result:
         if result is None:
             raise CameraTimeout(f"tidak ada frame dalam {timeout_ms} ms")
@@ -227,3 +231,9 @@ def grab_one(camera, timeout_ms: int = 1500) -> np.ndarray:
                 f"grab gagal: code={result.ErrorCode} desc={result.ErrorDescription}"
             )
         return np.array(result.Array, copy=True)
+
+
+def grab_one(camera, timeout_ms: int = 1500) -> np.ndarray:
+    """Kirim software trigger bila perlu lalu ambil satu frame (copy)."""
+    trigger_software(camera)
+    return retrieve_one(camera, timeout_ms=timeout_ms)
