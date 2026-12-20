@@ -11,6 +11,7 @@ services:
       - ./tests:/app/tests
       - ./docker:/app/docker
       - ./scripts:/app/scripts:ro
+      - ./native:/app/native
       - ./configs:/app/configs
       - ./data:/app/data
     environment:
