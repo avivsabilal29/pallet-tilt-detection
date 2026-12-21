@@ -55,6 +55,8 @@ def test_index_serves_local_assets_and_required_pages(tmp_path):
     assert "/api/profiles/save" in js.text
     assert "/api/profiles/load" in js.text
     assert "/api/profiles/revert" in js.text
+    assert 'profile_id: "default"' in js.text
+    assert "profile-default-btn" in js.text
     assert "/api/events" in js.text
     assert "/capture" in js.text
     assert "/ws" in js.text
@@ -93,6 +95,7 @@ def test_settings_and_dashboard_contract_in_assets(tmp_path):
     assert 'id="profile-save-btn"' in html
     assert 'id="profile-load-btn"' in html
     assert 'id="profile-revert-btn"' in html
+    assert 'id="profile-default-btn"' in html
     assert 'id="profile-select"' in html
     assert "Preview Kamera" in html
     assert "Lensa Manual" in html

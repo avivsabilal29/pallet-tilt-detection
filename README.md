@@ -125,9 +125,10 @@ left and renders controls on the right from the schema returned by
 - **Simpan Profil** saves the current live read-back as a revision under
   `data/camera/profiles/<id>/<revision>.yaml`; **Muat** applies a selected
   revision and moves `active.json` only after success; **Pulihkan last_good**
-  restores the previous pointer. **Revert form** discards local form edits and
-  reloads the server read-back; **Resync** is shown after a timeout or
-  validation error.
+  restores the previous pointer; **Default** loads the latest revision of the
+  `default` profile, which is the commissioned profile prepared to match the
+  reference view. **Revert form** discards local form edits and reloads the
+  server read-back; **Resync** is shown after a timeout or validation error.
 
 Profiles are the source of truth for camera settings and survive restart and
 camera reconnect with precedence `active -> last_good -> configs/default.yaml`.

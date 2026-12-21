@@ -445,9 +445,11 @@
     const saveButton = $("profile-save-btn");
     const loadButton = $("profile-load-btn");
     const revertButton = $("profile-revert-btn");
+    const defaultButton = $("profile-default-btn");
     if (saveButton) saveButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable || !live;
     if (loadButton) loadButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable || !live || !$("profile-select")?.options.length;
     if (revertButton) revertButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable || !live;
+    if (defaultButton) defaultButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable || !live;
     const applyButton = $("advanced-apply-btn");
     if (applyButton) applyButton.hidden = !state.manualPending || state.applying;
     const levelButtons = document.querySelectorAll(".level-btn");
@@ -863,6 +865,21 @@
     });
   }
 
+  async function loadDefaultProfile() {
+    await withProfileAction(async () => {
+      if (!window.confirm("Muat profil default hasil setup 1:1 dengan view asli?")) return;
+      setText("profile-msg", "Memuat profil default...");
+      const payload = await api("/api/profiles/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile_id: "default" }),
+      });
+      state.activeProfile = payload.active;
+      setText("profile-msg", `Default dimuat: ${payload.profile_id} rev ${payload.revision}`);
+      await loadSettings();
+    });
+  }
+
   async function toggleMode() {
     if (state.applying) return;
     const nextMode = state.mode === "live" ? "tuning" : "live";
@@ -922,6 +939,7 @@
     $("profile-save-btn")?.addEventListener("click", saveProfile);
     $("profile-load-btn")?.addEventListener("click", loadProfile);
     $("profile-revert-btn")?.addEventListener("click", revertProfile);
+    $("profile-default-btn")?.addEventListener("click", loadDefaultProfile);
     document.querySelectorAll(".level-btn").forEach((button) => {
       button.addEventListener("click", () => {
         if (state.level === button.dataset.level) return;

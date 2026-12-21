@@ -239,6 +239,10 @@ def _snapshot_controls(snapshot: dict) -> list[dict]:
             continue
         if spec.risk != settings.RISK_LIVE_SAFE:
             continue
+        # BalanceRatioRaw and BalanceRatioAbs address the same selector; storing
+        # both makes profile load order-dependent. Store the absolute float only.
+        if spec.key == "balance_ratio_raw":
+            continue
         controls.append(
             {
                 "key": spec.key,
