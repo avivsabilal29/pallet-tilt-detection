@@ -51,6 +51,7 @@ def test_load_default_config():
     assert cfg.data.dir == "/app/data"
     assert cfg.data.log_file == "logs/detections.jsonl"
     assert cfg.data.snapshot_dir == "snapshots"
+    assert cfg.data.capture_dir == "captures"
 
 
 @pytest.mark.parametrize("bad_target", [40, 205 + 1, 10])

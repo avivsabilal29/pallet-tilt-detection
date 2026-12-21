@@ -177,6 +177,9 @@ Config load_config(const std::string& path) {
     cfg.data.dir = as_string(require(data, "dir", "data"), "data.dir");
     cfg.data.log_file = as_string(require(data, "log_file", "data"), "data.log_file");
     cfg.data.snapshot_dir = as_string(require(data, "snapshot_dir", "data"), "data.snapshot_dir");
+    cfg.data.capture_dir = data["capture_dir"]
+                               ? as_string(data["capture_dir"], "data.capture_dir")
+                               : "captures";
     return cfg;
 }
 

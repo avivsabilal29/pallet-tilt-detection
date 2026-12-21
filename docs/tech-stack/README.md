@@ -86,9 +86,9 @@ and `probe` executables when pylon is found, and `native_tests`. The
 |---|---|---|
 | Camera transport | GigE Vision through pylon | Host networking is required in Docker; bridge networking cannot discover the GVCP camera |
 | In-process handoff | Bounded SPSC ring | Frame views point to preallocated capture slots; `ring_depth` default 2 |
-| Process handoff | POSIX shared memory | `/dev/shm/pallet_tilt_result` (PTLT) and `/dev/shm/pallet_tilt_preview` (PTPV) |
+| Process handoff | POSIX shared memory | `/dev/shm/pallet_tilt_result` (PTLT), `/dev/shm/pallet_tilt_preview` (PTPV), and `/dev/shm/pallet_tilt_capture` (PTCP) |
 | HMI transport | HTTP plus WebSocket pull and MJPEG | FastAPI/uvicorn; pull loop around 15 Hz; no X11 needed |
-| Persistence | JSONL plus PNG files | `data/logs/detections.jsonl`, full-resolution snapshots for NG and FAILSAFE |
+| Persistence | JSONL plus PNG files | `data/logs/detections.jsonl`, full-resolution snapshots for NG and FAILSAFE, and clean captures in `data/captures/` |
 | Fault injection | JSON control file | `RT_FAULT_CONTROL_FILE`; used by `scripts/soak_test.py` |
 | Packaging | Docker multi-stage image and gzip tar | `scripts/build.sh`, `scripts/export_image.sh`, `scripts/load_image.sh`, `scripts/run.sh` |
 | Host tooling | Bash, ethtool, iproute2, Python scripts | Network tuning, jitter measurement, soak and fault runner |

@@ -71,14 +71,19 @@ def _write_result(
     )
 
 
-def _make_app(tmp_path: Path):
+def _make_app(tmp_path: Path, capture_timeout_s: float = 2.5):
     cfg = load_config(DEFAULT_PATH)
     result_path = tmp_path / "result.shm"
     preview_path = tmp_path / "preview.shm"
+    capture_path = tmp_path / "capture.shm"
+    data_dir = tmp_path / "data"
     app = hmi.create_app(
         config=cfg,
         result_path=result_path,
         preview_path=preview_path,
+        capture_path=capture_path,
+        data_dir=data_dir,
+        capture_timeout_s=capture_timeout_s,
         frame_timeout_s=5.0,
         heartbeat_timeout_s=5.0,
     )
@@ -128,6 +133,98 @@ def test_home_page_has_video_element(tmp_path):
     assert "text/html" in response.headers["content-type"]
     assert "<video" in response.text
     assert "/ws" in response.text
+    assert 'id="capture-btn"' in response.text
+    assert "Capture photo" in response.text
+    assert "fetch('/capture'" in response.text
+
+
+def test_capture_without_rt_returns_503(tmp_path):
+    app, _, _ = _make_app(tmp_path)
+    with TestClient(app) as client:
+        response = client.post("/capture")
+    assert response.status_code == 503
+    assert response.json()["ok"] is False
+
+
+def test_capture_endpoint_saves_and_serves_png(tmp_path):
+    app, result_path, preview_path = _make_app(tmp_path)
+    capture_path = tmp_path / "capture.shm"
+    capture_filename = "capture_20261221_120000_123Z.png"
+    capture_png = tmp_path / "src.png"
+    image = np.zeros((1200, 1920, 3), np.uint8)
+    image[:, :960] = (10, 20, 30)
+    image[:, 960:] = (200, 210, 220)
+    ok, encoded = cv2.imencode(".png", image)
+    assert ok
+    capture_png.write_bytes(encoded.tobytes())
+
+    with shm.ShmResultWriter(result_path) as result_writer, shm.ShmPreviewWriter(
+        preview_path
+    ) as preview_writer:
+        now = time.monotonic_ns()
+        _write_result(
+            result_writer,
+            21,
+            ts_capture_ns=now - 4_000_000,
+            ts_decision_ns=now,
+            latency_ms=4.0,
+        )
+        preview_writer.write(21, now, _jpeg())
+        shm.CaptureControl(capture_path, reset=True).close()
+
+        def fake_rt() -> None:
+            deadline = time.monotonic() + 3.0
+            with shm.CaptureControl(capture_path) as control:
+                while time.monotonic() < deadline:
+                    request_id = control.read_request()
+                    if request_id:
+                        capture_dir = tmp_path / "data" / "captures"
+                        capture_dir.mkdir(parents=True, exist_ok=True)
+                        (capture_dir / capture_filename).write_bytes(capture_png.read_bytes())
+                        control.write_ack(request_id, True, capture_filename)
+                        return
+                    time.sleep(0.01)
+
+        worker = threading.Thread(target=fake_rt, daemon=True)
+        worker.start()
+        with TestClient(app) as client:
+            response = client.post("/capture")
+            assert response.status_code == 200
+            payload = response.json()
+            assert payload["ok"] is True
+            assert payload["filename"] == capture_filename
+            assert payload["url"] == f"/captures/{capture_filename}"
+
+            download = client.get(payload["url"])
+            assert download.status_code == 200
+            assert download.headers["content-type"] == "image/png"
+            assert download.content == capture_png.read_bytes()
+            assert "attachment" in download.headers.get("content-disposition", "")
+
+            missing = client.get("/captures/capture_missing.png")
+            assert missing.status_code == 404
+        worker.join(timeout=1.0)
+
+
+def test_capture_times_out_without_ack(tmp_path):
+    app, result_path, preview_path = _make_app(tmp_path, capture_timeout_s=0.2)
+    with shm.ShmResultWriter(result_path) as result_writer, shm.ShmPreviewWriter(
+        preview_path
+    ) as preview_writer:
+        now = time.monotonic_ns()
+        _write_result(
+            result_writer,
+            22,
+            ts_capture_ns=now - 4_000_000,
+            ts_decision_ns=now,
+            latency_ms=4.0,
+        )
+        preview_writer.write(22, now, _jpeg())
+        with TestClient(app) as client:
+            response = client.post("/capture")
+    assert response.status_code == 504
+    assert response.json()["ok"] is False
+    assert "timeout" in response.json()["error"]
 
 
 def test_status_and_health_without_writer(tmp_path):

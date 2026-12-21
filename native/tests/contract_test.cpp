@@ -108,6 +108,31 @@ TEST(ContractTest, ResultAndHealthRoundtrip) {
     std::filesystem::remove(path);
 }
 
+TEST(ContractTest, CaptureControlAckRoundtrip) {
+    const std::string path = temp_path("capture");
+    const std::string filename = "capture_20261221_120000_123Z.png";
+    {
+        pallet::CaptureControl control(path);
+        EXPECT_EQ(control.request_id(), 0u);
+        control.write_ack(42, true, filename);
+        EXPECT_EQ(control.request_id(), 0u);
+        control.write_ack(43, false, "");
+    }
+    const auto bytes = read_file(path, pallet::kCaptureShmSize);
+    EXPECT_EQ(read_u32(bytes, 0), pallet::kCaptureMagic);
+    EXPECT_EQ(read_u32(bytes, 4), pallet::kCaptureLayoutVersion);
+    EXPECT_EQ(read_u64(bytes, pallet::kCaptureRequestIdOffset), 0u);
+    EXPECT_EQ(read_u64(bytes, pallet::kCaptureAckIdOffset), 43u);
+    EXPECT_EQ(read_u32(bytes, pallet::kCaptureAckStateOffset), pallet::kCaptureAckError);
+    EXPECT_EQ(read_u32(bytes, pallet::kCaptureAckPathLengthOffset), 0u);
+    EXPECT_EQ(pallet::kCaptureRequestIdOffset, 8u);
+    EXPECT_EQ(pallet::kCaptureAckIdOffset, 16u);
+    EXPECT_EQ(pallet::kCaptureAckStateOffset, 24u);
+    EXPECT_EQ(pallet::kCaptureAckPathLengthOffset, 28u);
+    EXPECT_EQ(pallet::kCapturePathOffset, 32u);
+    std::filesystem::remove(path);
+}
+
 TEST(ContractTest, PreviewSlotDropOldestAndHeartbeat) {
     const std::string path = temp_path("preview");
     {

@@ -40,6 +40,21 @@ constexpr std::size_t kPreviewLengthOffset = 24;
 constexpr std::size_t kPreviewSeqlockOffset = 28;
 constexpr std::size_t kPreviewHeartbeatNsOffset = 32;
 
+// Capture control shared memory: request/ack for full-resolution still capture.
+constexpr std::uint32_t kCaptureMagic = 0x50544350u;  // "PTCP"
+constexpr std::uint32_t kCaptureLayoutVersion = 1;
+constexpr std::size_t kCaptureHeaderSize = 32;
+constexpr std::size_t kCapturePathMax = 256;
+constexpr std::size_t kCaptureShmSize = kCaptureHeaderSize + kCapturePathMax;
+constexpr std::size_t kCaptureRequestIdOffset = 8;
+constexpr std::size_t kCaptureAckIdOffset = 16;
+constexpr std::size_t kCaptureAckStateOffset = 24;
+constexpr std::size_t kCaptureAckPathLengthOffset = 28;
+constexpr std::size_t kCapturePathOffset = 32;
+constexpr std::uint32_t kCaptureAckPending = 0;
+constexpr std::uint32_t kCaptureAckSaved = 1;
+constexpr std::uint32_t kCaptureAckError = 2;
+
 struct FrameResultV1 {
     std::uint16_t version;
     std::uint64_t seq;

@@ -310,6 +310,76 @@ def test_fault_state_camera_request_and_writer_stall():
     assert state.writer_stall_remaining_ns() == 0
 
 
+def test_async_writer_capture_fullres_clean_png_with_ack(tmp_path):
+    cfg = load_config(DEFAULT_PATH)
+    preview_path = tmp_path / "preview.shm"
+    capture_path = tmp_path / "capture.shm"
+    data_dir = tmp_path / "data"
+    queue = BoundedDropQueue(4)
+    preview_writer = shm.ShmPreviewWriter(preview_path)
+    capture_control = shm.CaptureControl(capture_path, reset=True)
+    writer = AsyncWriter(
+        cfg,
+        "BGR8",
+        "top",
+        data_dir,
+        preview_writer,
+        queue,
+        capture_control=capture_control,
+    )
+    frame = np.zeros((1200, 1920, 3), np.uint8)
+    frame[:, :960] = (10, 20, 30)
+    frame[:, 960:] = (200, 210, 220)
+    now = time.monotonic_ns()
+    request_id = 987654321
+    capture_control.set_request(request_id)
+    queue.put(
+        WriterJob(
+            seq=7,
+            ts_capture_ns=now - 5_000_000,
+            ts_decision_ns=now,
+            latency_ms=5.0,
+            verdict=int(Verdict.OK),
+            reason=0,
+            reason_text="dalam batas",
+            tilt_deg=0.2,
+            offset=(1.0, 2.0),
+            lines=(),
+            bbox=None,
+            frame=frame,
+            state="RUNNING",
+            exposure_us=38000.0,
+            gain=238,
+            capture_request_id=request_id,
+        )
+    )
+    writer.start()
+    ack = None
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        ack = capture_control.read_ack()
+        if ack is not None and int(ack["ack_id"]) == request_id:
+            break
+        time.sleep(0.02)
+    writer.stop(timeout=5.0)
+    queue.close()
+    assert ack is not None and int(ack["ack_id"]) == request_id
+    assert int(ack["state"]) == shm.CAPTURE_ACK_SAVED
+    filename = str(ack["filename"])
+    assert filename.startswith("capture_")
+    assert filename.endswith(".png")
+    capture_path_file = data_dir / cfg.data.capture_dir / filename
+    assert capture_path_file.is_file()
+    saved = cv2.imread(str(capture_path_file), cv2.IMREAD_COLOR)
+    assert saved is not None and saved.shape == (1200, 1920, 3)
+    # Capture harus frame penuh yang bersih (tanpa overlay) dan lossless PNG.
+    assert np.array_equal(saved, frame)
+    assert writer.captures == 1
+    assert writer.errors == 0
+    preview_writer.close()
+    capture_control.close()
+
+
 class _NullGrabResult:
     def GrabSucceeded(self):
         raise RuntimeError("No grab result data is referenced. Cannot access NULL pointer.")

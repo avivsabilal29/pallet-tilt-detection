@@ -6,14 +6,15 @@ import asyncio
 import math
 import struct
 import time
+import threading
 from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
 from . import shm
 from .config import Config, load_config
@@ -63,8 +64,12 @@ class HmiContext:
     config: Config | None = None
     result_path: str | Path = shm.DEFAULT_RESULT_PATH
     preview_path: str | Path = shm.DEFAULT_PREVIEW_PATH
+    capture_path: str | Path = shm.DEFAULT_CAPTURE_PATH
+    capture_timeout_s: float = 2.5
+    data_dir: str | Path | None = None
     frame_timeout_s: float = 5.0
     heartbeat_timeout_s: float = 5.0
+    capture_lock: threading.Lock = field(default_factory=threading.Lock)
     fps_tracker: FpsTracker = field(default_factory=FpsTracker)
 
     def get_config(self) -> Config:
@@ -199,6 +204,12 @@ INDEX_HTML = """<!doctype html>
   #state-badge.NO_DATA { background: #8a1f1f; }
   main { padding: 16px; display: grid; gap: 12px; max-width: 1000px; }
   #stream { width: 100%; max-width: 960px; aspect-ratio: 16 / 10; background: #000; border: 1px solid #333; }
+  .capture-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  #capture-btn { padding: 8px 16px; border: 1px solid #444; border-radius: 6px; background: #1b7f3a; color: #fff; font-size: 14px; cursor: pointer; }
+  #capture-btn:hover:not(:disabled) { background: #229347; }
+  #capture-btn:disabled { opacity: 0.6; cursor: wait; }
+  #capture-msg { font-size: 13px; color: #bbb; overflow-wrap: anywhere; }
+  #capture-msg a { color: #7fc8ff; margin-left: 8px; }
   pre { background: #1a1a1a; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; }
 </style>
 </head>
@@ -211,6 +222,10 @@ INDEX_HTML = """<!doctype html>
   <video id="stream" autoplay muted playsinline></video>
   <canvas id="frame-buffer" width="960" height="600" hidden></canvas>
   <pre id="status">memuat status...</pre>
+  <div class="capture-row">
+    <button id="capture-btn" type="button">Capture photo</button>
+    <span id="capture-msg">Belum ada capture.</span>
+  </div>
   <p>Cadangan MJPEG: <a href="/mjpeg">/mjpeg</a> | Status JSON: <a href="/status">/status</a> | Health: <a href="/health">/health</a></p>
 </main>
 <script>
@@ -220,6 +235,8 @@ INDEX_HTML = """<!doctype html>
   const ctx = canvas.getContext('2d');
   const statusEl = document.getElementById('status');
   const badge = document.getElementById('state-badge');
+  const captureBtn = document.getElementById('capture-btn');
+  const captureMsg = document.getElementById('capture-msg');
 
   function ensureStream() {
     if (!video.srcObject) {
@@ -285,6 +302,33 @@ INDEX_HTML = """<!doctype html>
 
   refreshStatus();
   setInterval(refreshStatus, 1000);
+
+  captureBtn.addEventListener('click', async () => {
+    if (captureBtn.disabled) return;
+    captureBtn.disabled = true;
+    captureMsg.textContent = 'Capturing...';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch('/capture', { method: 'POST', signal: controller.signal });
+      let data = {};
+      try { data = await res.json(); } catch (err) {}
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+      captureMsg.textContent = 'Saved: ' + data.filename;
+      const link = document.createElement('a');
+      link.href = data.url;
+      link.download = data.filename;
+      link.textContent = 'Download';
+      captureMsg.appendChild(link);
+    } catch (err) {
+      captureMsg.textContent = 'Capture failed: ' + (err.name === 'AbortError' ? 'timeout' : err.message);
+    } finally {
+      clearTimeout(timer);
+      captureBtn.disabled = false;
+    }
+  });
 })();
 </script>
 </body>
@@ -292,11 +336,20 @@ INDEX_HTML = """<!doctype html>
 """
 
 
+def _capture_dir(ctx: HmiContext) -> Path:
+    cfg = ctx.get_config()
+    base = Path(ctx.data_dir) if ctx.data_dir is not None else Path(cfg.data.dir)
+    return base / cfg.data.capture_dir
+
+
 def create_app(
     config: Config | None = None,
     config_path: str | None = None,
     result_path: str | Path | None = None,
     preview_path: str | Path | None = None,
+    capture_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    capture_timeout_s: float = 2.5,
     frame_timeout_s: float = 5.0,
     heartbeat_timeout_s: float = 5.0,
 ) -> FastAPI:
@@ -306,6 +359,9 @@ def create_app(
         config=config,
         result_path=result_path or shm.result_path_from_env(),
         preview_path=preview_path or shm.preview_path_from_env(),
+        capture_path=capture_path or shm.capture_path_from_env(),
+        capture_timeout_s=capture_timeout_s,
+        data_dir=data_dir,
         frame_timeout_s=frame_timeout_s,
         heartbeat_timeout_s=heartbeat_timeout_s,
     )
@@ -332,6 +388,79 @@ def create_app(
     @app.get("/status")
     async def status() -> dict:
         return _status_dict(app.state.ctx)
+
+    @app.post("/capture")
+    async def capture() -> JSONResponse:
+        ctx = app.state.ctx
+        data = _collect(ctx)
+        if not data["rt_alive"]:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "error": "RT process not alive"},
+            )
+        if not ctx.capture_lock.acquire(blocking=False):
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "error": "capture already in progress"},
+            )
+        try:
+            with shm.CaptureControl(ctx.capture_path) as control:
+                request_id = time.time_ns() or 1
+                control.set_request(request_id)
+                deadline = time.monotonic() + float(ctx.capture_timeout_s)
+                ack = None
+                while time.monotonic() < deadline:
+                    ack = control.read_ack()
+                    if ack is not None and int(ack["ack_id"]) == request_id:
+                        break
+                    await asyncio.sleep(0.02)
+                if ack is None or int(ack["ack_id"]) != request_id:
+                    return JSONResponse(
+                        status_code=504,
+                        content={"ok": False, "error": "capture timeout"},
+                    )
+                if int(ack["state"]) == shm.CAPTURE_ACK_SAVED and ack["filename"]:
+                    filename = str(ack["filename"])
+                    return JSONResponse(
+                        status_code=200,
+                        content={
+                            "ok": True,
+                            "filename": filename,
+                            "url": f"/captures/{filename}",
+                        },
+                    )
+                return JSONResponse(
+                    status_code=500,
+                    content={"ok": False, "error": "capture failed"},
+                )
+        except OSError as exc:
+            return JSONResponse(
+                status_code=503,
+                content={"ok": False, "error": f"capture control unavailable: {exc}"},
+            )
+        finally:
+            ctx.capture_lock.release()
+
+    @app.get("/captures/{filename}")
+    async def saved_capture(filename: str) -> FileResponse:
+        ctx = app.state.ctx
+        if (
+            not filename.startswith("capture_")
+            or not filename.endswith(".png")
+            or Path(filename).name != filename
+            or "/" in filename
+            or "\\" in filename
+        ):
+            raise HTTPException(status_code=404, detail="capture not found")
+        capture_dir = _capture_dir(ctx).resolve()
+        path = (capture_dir / filename).resolve()
+        try:
+            path.relative_to(capture_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="capture not found") from exc
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="capture not found")
+        return FileResponse(path, media_type="image/png", filename=filename)
 
     @app.get("/health")
     async def health() -> JSONResponse:

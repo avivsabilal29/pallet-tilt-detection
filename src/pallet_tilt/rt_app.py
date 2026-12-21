@@ -184,6 +184,7 @@ class WriterJob:
     state: str
     exposure_us: float | None
     gain: int | None
+    capture_request_id: int = 0
 
 
 class RunStats:
@@ -284,22 +285,28 @@ class AsyncWriter:
         logger: DetectionLogger | None = None,
         cpu: int = 0,
         fault_state: FaultState | None = None,
+        capture_control: shm.CaptureControl | None = None,
     ):
         self.config = config
         self.roi = config.pipeline.roi_top if roi_name == "top" else config.pipeline.roi_side
         self.pixel_format = pixel_format
         self.data_dir = Path(data_dir)
         self.logger = logger or DetectionLogger(
-            data_dir, config.data.log_file, config.data.snapshot_dir
+            data_dir,
+            config.data.log_file,
+            config.data.snapshot_dir,
+            config.data.capture_dir,
         )
         self.preview_writer = preview_writer
         self.queue = queue
         self.cpu = cpu
         self.fault_state = fault_state
+        self.capture_control = capture_control
         self.stop_event = threading.Event()
         self.thread = threading.Thread(target=self._run, name="writer", daemon=True)
         self.logged = 0
         self.snapshots = 0
+        self.captures = 0
         self.preview_encoded = 0
         self.errors = 0
 
@@ -345,6 +352,21 @@ class AsyncWriter:
             lines=job.lines,
             bbox=job.bbox,
         )
+
+        if job.capture_request_id and self.capture_control is not None:
+            try:
+                capture_frame = preprocess.to_bgr(job.frame, self.pixel_format)
+                capture_path = self.logger.save_capture(capture_frame)
+                self.capture_control.write_ack(
+                    job.capture_request_id, True, capture_path.name
+                )
+                self.captures += 1
+            except Exception as exc:
+                try:
+                    self.capture_control.write_ack(job.capture_request_id, False)
+                except Exception:
+                    pass
+                print(f"capture error: {type(exc).__name__}: {exc}", flush=True)
 
         preview_w, preview_h = self.config.hmi.preview_size
         preview_img = cv2.resize(
@@ -497,9 +519,11 @@ def geometry_loop(
     watchdog: Watchdog,
     stats: RunStats,
     stop_event: threading.Event,
+    capture_control: shm.CaptureControl | None = None,
 ) -> None:
     configure_thread(config.rt.cpu_geometry, 80, "geometry")
     processed = 0
+    last_capture_request = 0
     while not stop_event.is_set():
         item = ring.get(timeout=0.1)
         if item is None:
@@ -544,6 +568,11 @@ def geometry_loop(
             else None
         )
         failsafe = int(result.verdict) == int(Verdict.FAILSAFE)
+        capture_request_id = 0
+        if capture_control is not None:
+            request_id = capture_control.read_request()
+            if request_id and request_id != last_capture_request:
+                capture_request_id = request_id
         job = WriterJob(
             seq=seq,
             ts_capture_ns=ts_capture_ns,
@@ -560,8 +589,11 @@ def geometry_loop(
             state=watchdog.state,
             exposure_us=stats.exposure_us,
             gain=stats.gain,
+            capture_request_id=capture_request_id,
         )
         writer_queue.put(job)
+        if capture_request_id:
+            last_capture_request = capture_request_id
         _publish_health(writer_result, watchdog, ring, writer_queue)
         processed += 1
         stats.processed = processed
@@ -651,6 +683,7 @@ def run_rt(args: argparse.Namespace) -> int:
     data_dir = Path(args.data_dir) if args.data_dir else Path(config.data.dir)
     result_path = args.result_path or shm.result_path_from_env()
     preview_path = args.preview_path or shm.preview_path_from_env()
+    capture_path = shm.capture_path_from_env()
 
     locked = try_mlockall()
     print(f"rt: mlockall {'ok' if locked else 'gagal (lanjut)'}", flush=True)
@@ -662,6 +695,7 @@ def run_rt(args: argparse.Namespace) -> int:
 
     writer_result = shm.ShmResultWriter(result_path)
     preview_writer = shm.ShmPreviewWriter(preview_path)
+    capture_control = shm.CaptureControl(capture_path, reset=True)
     ring = BoundedDropQueue(config.rt.ring_depth)
     writer_queue = BoundedDropQueue(config.rt.writer_queue_depth)
     watchdog = Watchdog(
@@ -669,7 +703,9 @@ def run_rt(args: argparse.Namespace) -> int:
         frame_timeout_ms=config.rt.frame_timeout_ms,
     )
     stats = RunStats()
-    logger = DetectionLogger(data_dir, config.data.log_file, config.data.snapshot_dir)
+    logger = DetectionLogger(
+        data_dir, config.data.log_file, config.data.snapshot_dir, config.data.capture_dir
+    )
     fault_state = FaultState() if args.fault_control_file else None
     writer = AsyncWriter(
         config,
@@ -680,6 +716,7 @@ def run_rt(args: argparse.Namespace) -> int:
         writer_queue,
         logger=logger,
         fault_state=fault_state,
+        capture_control=capture_control,
     )
     stop_event = threading.Event()
     writer_result.write_health(state=shm.RESULT_STATE_RUNNING)
@@ -692,8 +729,8 @@ def run_rt(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGINT, _handle_signal)
 
     print(
-        f"rt: start result={result_path} preview={preview_path} data={data_dir} "
-        f"frames={args.frames} duration_s={args.duration_s} "
+        f"rt: start result={result_path} preview={preview_path} capture={capture_path} "
+        f"data={data_dir} frames={args.frames} duration_s={args.duration_s} "
         f"deadline_ms={config.rt.deadline_ms} ring_depth={config.rt.ring_depth} "
         f"writer_queue_depth={config.rt.writer_queue_depth}",
         flush=True,
@@ -708,7 +745,17 @@ def run_rt(args: argparse.Namespace) -> int:
     )
     geometry_thread = threading.Thread(
         target=geometry_loop,
-        args=(config, args, ring, writer_queue, writer_result, watchdog, stats, stop_event),
+        args=(
+            config,
+            args,
+            ring,
+            writer_queue,
+            writer_result,
+            watchdog,
+            stats,
+            stop_event,
+            capture_control,
+        ),
         name="geometry",
         daemon=True,
     )
@@ -755,12 +802,13 @@ def run_rt(args: argparse.Namespace) -> int:
     _publish_health(writer_result, watchdog, ring, writer_queue)
     print(
         f"rt: selesai captured_seq={stats.captured_seq} processed={stats.processed} "
-        f"logged={writer.logged} snapshots={writer.snapshots} "
+        f"logged={writer.logged} snapshots={writer.snapshots} captures={writer.captures} "
         f"ring_dropped={ring.dropped} writer_dropped={writer_queue.dropped} "
         f"deadline_misses={watchdog.deadline_misses} state={watchdog.state} "
         f"writer_errors={writer.errors}",
         flush=True,
     )
+    capture_control.close()
     preview_writer.close()
     writer_result.close()
     return 0

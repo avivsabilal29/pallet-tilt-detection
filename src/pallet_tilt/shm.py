@@ -87,8 +87,23 @@ PREVIEW_LENGTH_OFFSET = 24
 PREVIEW_SEQLOCK_OFFSET = 28
 PREVIEW_HEARTBEAT_NS_OFFSET = 32
 
+CAPTURE_MAGIC = 0x50544350  # "PTCP"
+CAPTURE_LAYOUT_VERSION = 1
+CAPTURE_HEADER_SIZE = 32
+CAPTURE_PATH_MAX = 256
+CAPTURE_SHM_SIZE = CAPTURE_HEADER_SIZE + CAPTURE_PATH_MAX
+CAPTURE_REQUEST_ID_OFFSET = 8
+CAPTURE_ACK_ID_OFFSET = 16
+CAPTURE_ACK_STATE_OFFSET = 24
+CAPTURE_ACK_PATH_LENGTH_OFFSET = 28
+CAPTURE_PATH_OFFSET = 32
+CAPTURE_ACK_PENDING = 0
+CAPTURE_ACK_SAVED = 1
+CAPTURE_ACK_ERROR = 2
+
 DEFAULT_RESULT_PATH = "/dev/shm/pallet_tilt_result"
 DEFAULT_PREVIEW_PATH = "/dev/shm/pallet_tilt_preview"
+DEFAULT_CAPTURE_PATH = "/dev/shm/pallet_tilt_capture"
 
 
 def result_path_from_env() -> str:
@@ -97,6 +112,10 @@ def result_path_from_env() -> str:
 
 def preview_path_from_env() -> str:
     return os.environ.get("PALLET_SHM_PREVIEW", DEFAULT_PREVIEW_PATH)
+
+
+def capture_path_from_env() -> str:
+    return os.environ.get("PALLET_SHM_CAPTURE", DEFAULT_CAPTURE_PATH)
 
 
 def result_seqlock_offset(slot: int) -> int:
@@ -448,3 +467,83 @@ def read_result(timeout_ms: float = 0.0, path: str | Path | None = None) -> Fram
 
 def read_preview(timeout_ms: float = 0.0, path: str | Path | None = None) -> PreviewFrame | None:
     return ShmPreviewReader(path or preview_path_from_env()).read(timeout_ms=timeout_ms)
+
+
+class CaptureControl:
+    """Shared memory request/ack untuk capture foto full-resolution dari HMI."""
+
+    def __init__(self, path: str | Path = DEFAULT_CAPTURE_PATH, reset: bool = False):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o666)
+        if os.fstat(self._fd).st_size < CAPTURE_SHM_SIZE:
+            os.ftruncate(self._fd, CAPTURE_SHM_SIZE)
+        self._mm = mmap.mmap(self._fd, CAPTURE_SHM_SIZE)
+        magic = struct.unpack_from("<I", self._mm, 0)[0]
+        version = struct.unpack_from("<I", self._mm, 4)[0]
+        if reset or magic != CAPTURE_MAGIC or version != CAPTURE_LAYOUT_VERSION:
+            self._mm[:CAPTURE_SHM_SIZE] = b"\x00" * CAPTURE_SHM_SIZE
+            struct.pack_into("<I", self._mm, 0, CAPTURE_MAGIC)
+            struct.pack_into("<I", self._mm, 4, CAPTURE_LAYOUT_VERSION)
+            struct.pack_into("<I", self._mm, CAPTURE_ACK_STATE_OFFSET, CAPTURE_ACK_PENDING)
+
+    def close(self) -> None:
+        try:
+            self._mm.close()
+        except Exception:
+            pass
+        try:
+            os.close(self._fd)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def set_request(self, request_id: int) -> None:
+        request_id = int(request_id) & 0xFFFFFFFFFFFFFFFF
+        struct.pack_into("<Q", self._mm, CAPTURE_ACK_ID_OFFSET, 0)
+        struct.pack_into("<I", self._mm, CAPTURE_ACK_STATE_OFFSET, CAPTURE_ACK_PENDING)
+        struct.pack_into("<I", self._mm, CAPTURE_ACK_PATH_LENGTH_OFFSET, 0)
+        struct.pack_into("<Q", self._mm, CAPTURE_REQUEST_ID_OFFSET, request_id)
+
+    def read_request(self) -> int:
+        return int(struct.unpack_from("<Q", self._mm, CAPTURE_REQUEST_ID_OFFSET)[0])
+
+    def write_ack(self, request_id: int, ok: bool, filename: str = "") -> None:
+        request_id = int(request_id) & 0xFFFFFFFFFFFFFFFF
+        self._mm[CAPTURE_PATH_OFFSET : CAPTURE_PATH_OFFSET + CAPTURE_PATH_MAX] = (
+            b"\x00" * CAPTURE_PATH_MAX
+        )
+        if ok and filename:
+            payload = filename.encode("utf-8")[: CAPTURE_PATH_MAX - 1]
+            self._mm[CAPTURE_PATH_OFFSET : CAPTURE_PATH_OFFSET + len(payload)] = payload
+            struct.pack_into("<I", self._mm, CAPTURE_ACK_PATH_LENGTH_OFFSET, len(payload))
+            struct.pack_into("<I", self._mm, CAPTURE_ACK_STATE_OFFSET, CAPTURE_ACK_SAVED)
+        else:
+            struct.pack_into("<I", self._mm, CAPTURE_ACK_PATH_LENGTH_OFFSET, 0)
+            struct.pack_into("<I", self._mm, CAPTURE_ACK_STATE_OFFSET, CAPTURE_ACK_ERROR)
+        struct.pack_into("<Q", self._mm, CAPTURE_ACK_ID_OFFSET, request_id)
+
+    def read_ack(self) -> dict[str, int | str | None] | None:
+        ack_id = int(struct.unpack_from("<Q", self._mm, CAPTURE_ACK_ID_OFFSET)[0])
+        state = int(struct.unpack_from("<I", self._mm, CAPTURE_ACK_STATE_OFFSET)[0])
+        length = int(struct.unpack_from("<I", self._mm, CAPTURE_ACK_PATH_LENGTH_OFFSET)[0])
+        if length > CAPTURE_PATH_MAX - 1:
+            length = 0
+        raw = bytes(
+            self._mm[CAPTURE_PATH_OFFSET : CAPTURE_PATH_OFFSET + length]
+        )
+        try:
+            filename = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            filename = ""
+        return {
+            "request_id": int(struct.unpack_from("<Q", self._mm, CAPTURE_REQUEST_ID_OFFSET)[0]),
+            "ack_id": ack_id,
+            "state": state,
+            "filename": filename,
+        }

@@ -41,6 +41,7 @@ struct WriterJob {
     double exposure_us = 0.0;
     int gain = 0;
     Roi roi;
+    std::uint64_t capture_request_id = 0;
 };
 
 class WriterQueue {
@@ -52,7 +53,7 @@ class WriterQueue {
     // Returns a free slot. If the ready queue is full, the oldest slot is
     // recycled and counted as a writer drop, matching the Python drop-oldest
     // policy without allocating in the hot path.
-    WriterJob* acquire(bool& dropped);
+    WriterJob* acquire(bool& dropped, std::uint64_t* dropped_capture_request = nullptr);
     void publish(WriterJob* job);
     WriterJob* wait_pop(std::uint64_t timeout_ms);
     void release(WriterJob* job);
@@ -74,7 +75,7 @@ class WriterQueue {
 class LogWriter {
   public:
     LogWriter(const Config& config, const std::string& data_dir, PreviewWriter& preview,
-              WriterQueue& queue);
+              WriterQueue& queue, CaptureControl* capture_control = nullptr);
     ~LogWriter();
     LogWriter(const LogWriter&) = delete;
     LogWriter& operator=(const LogWriter&) = delete;
@@ -83,6 +84,7 @@ class LogWriter {
     void stop();
     std::uint64_t logged() const { return logged_.load(std::memory_order_relaxed); }
     std::uint64_t snapshots() const { return snapshots_.load(std::memory_order_relaxed); }
+    std::uint64_t captures() const { return captures_.load(std::memory_order_relaxed); }
     std::uint64_t errors() const { return errors_.load(std::memory_order_relaxed); }
     std::uint64_t preview_encoded() const { return preview_encoded_.load(std::memory_order_relaxed); }
     void set_writer_stall(std::atomic<std::int64_t>* until_ns) { writer_stall_until_ = until_ns; }
@@ -97,12 +99,15 @@ class LogWriter {
     std::string data_dir_;
     std::string log_path_;
     std::string snapshot_dir_;
+    std::string capture_dir_;
     PreviewWriter& preview_;
     WriterQueue& queue_;
+    CaptureControl* capture_control_ = nullptr;
     std::thread thread_;
     std::atomic<bool> stop_{false};
     std::atomic<std::uint64_t> logged_{0};
     std::atomic<std::uint64_t> snapshots_{0};
+    std::atomic<std::uint64_t> captures_{0};
     std::atomic<std::uint64_t> errors_{0};
     std::atomic<std::uint64_t> preview_encoded_{0};
     std::atomic<std::int64_t>* writer_stall_until_ = nullptr;

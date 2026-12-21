@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -28,6 +29,11 @@ std::uint32_t load_u32(const std::uint8_t* map, std::size_t offset) {
 void store_u64(std::uint8_t* map, std::size_t offset, std::uint64_t value) {
     auto* ptr = reinterpret_cast<std::uint64_t*>(map + offset);
     __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
+}
+
+std::uint64_t load_u64(const std::uint8_t* map, std::size_t offset) {
+    auto* ptr = reinterpret_cast<const std::uint64_t*>(map + offset);
+    return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
 }
 
 std::uint32_t seqlock_for_slot(int slot) {
@@ -183,6 +189,67 @@ void PreviewWriter::write(std::uint64_t seq, std::uint64_t ts_ns, const std::uin
     const std::uint32_t even = (odd + 1u) & 0xFFFFFFFFu;
     store_u32(map_, kPreviewSeqlockOffset, even);
     seqlock_ = even;
+}
+
+CaptureControl::CaptureControl(const std::string& path) : path_(path) {
+    ensure_parent_dir(path_);
+    fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR, 0666);
+    if (fd_ < 0) {
+        throw std::runtime_error("open capture shm gagal: " + path_ + ": " + std::strerror(errno));
+    }
+    if (::ftruncate(fd_, static_cast<off_t>(kCaptureShmSize)) != 0) {
+        const std::string error = std::strerror(errno);
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("ftruncate capture shm gagal: " + error);
+    }
+    void* map = ::mmap(nullptr, kCaptureShmSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0);
+    if (map == MAP_FAILED) {
+        const std::string error = std::strerror(errno);
+        ::close(fd_);
+        fd_ = -1;
+        throw std::runtime_error("mmap capture shm gagal: " + error);
+    }
+    map_ = static_cast<std::uint8_t*>(map);
+    std::memset(map_, 0, kCaptureShmSize);
+    store_u32(map_, 0, kCaptureMagic);
+    store_u32(map_, 4, kCaptureLayoutVersion);
+    store_u32(map_, kCaptureAckStateOffset, kCaptureAckPending);
+}
+
+CaptureControl::~CaptureControl() {
+    if (map_ != nullptr) {
+        ::munmap(map_, kCaptureShmSize);
+        map_ = nullptr;
+    }
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+}
+
+std::uint64_t CaptureControl::request_id() const {
+    if (map_ == nullptr) {
+        return 0;
+    }
+    return load_u64(map_, kCaptureRequestIdOffset);
+}
+
+void CaptureControl::write_ack(std::uint64_t request_id, bool ok, const std::string& filename) {
+    if (map_ == nullptr) {
+        return;
+    }
+    std::memset(map_ + kCapturePathOffset, 0, kCapturePathMax);
+    if (ok) {
+        const std::size_t length = std::min(filename.size(), kCapturePathMax - 1);
+        std::memcpy(map_ + kCapturePathOffset, filename.data(), length);
+        store_u32(map_, kCaptureAckPathLengthOffset, static_cast<std::uint32_t>(length));
+        store_u32(map_, kCaptureAckStateOffset, kCaptureAckSaved);
+    } else {
+        store_u32(map_, kCaptureAckPathLengthOffset, 0);
+        store_u32(map_, kCaptureAckStateOffset, kCaptureAckError);
+    }
+    store_u64(map_, kCaptureAckIdOffset, request_id);
 }
 
 }  // namespace pallet

@@ -53,4 +53,21 @@ class PreviewWriter {
     mutable std::mutex write_mutex_;
 };
 
+class CaptureControl {
+  public:
+    explicit CaptureControl(const std::string& path);
+    ~CaptureControl();
+    CaptureControl(const CaptureControl&) = delete;
+    CaptureControl& operator=(const CaptureControl&) = delete;
+
+    std::uint64_t request_id() const;
+    void write_ack(std::uint64_t request_id, bool ok, const std::string& filename);
+    const std::string& path() const { return path_; }
+
+  private:
+    std::string path_;
+    int fd_ = -1;
+    std::uint8_t* map_ = nullptr;
+};
+
 }  // namespace pallet

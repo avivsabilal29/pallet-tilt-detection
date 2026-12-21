@@ -51,8 +51,8 @@ The C++ `rt-core` process contains the following threads and components:
 | Geometry thread | `native/src/rt_core.cpp` `geometry_loop` | Pops a frame, crops the configured ROI, converts Bayer to gray, runs `detect_tilt` and `detect_object`, computes offset, evaluates the verdict, checks the deadline, writes `FrameResult v1`, and queues a writer job | `RT_CPU_GEOMETRY` (default CPU 3), `SCHED_FIFO` 80 |
 | Watchdog thread | `native/src/watchdog.cpp` and `watchdog_loop` | Checks stale camera frames (default 2000 ms), publishes health fields, and touches the preview heartbeat every 100 ms | CPU 0, `SCHED_OTHER` |
 | Optional fault-control thread | `native/src/rt_core.cpp` `fault_control_loop` | Polls `RT_FAULT_CONTROL_FILE` for `camera_loss`, `camera_timeout`, and `writer_stall` requests used by the soak tests | CPU 0, `SCHED_OTHER` |
-| Log writer | `native/src/log_writer.cpp` | Separate `LogWriter` thread: converts the frame for overlay, encodes the 960x600 JPEG preview, writes full-resolution snapshots for NG and FAILSAFE, and appends JSONL records | `SCHED_OTHER`; inherits the RT process affinity unless explicitly pinned. It is not a real-time thread |
-| HMI | `src/pallet_tilt/hmi.py` | FastAPI app served by `uvicorn --workers 1`: reads shared memory, serves `/`, `/ws`, `/mjpeg`, `/status`, `/health`, and a browser UI with a WebSocket pull loop | `${HMI_CPU}` (default CPU 0-1), `nice 10` |
+| Log writer | `native/src/log_writer.cpp` | Separate `LogWriter` thread: converts the frame for overlay, encodes the 960x600 JPEG preview, writes full-resolution snapshots for NG and FAILSAFE, encodes requested full-resolution captures, writes capture acknowledgements, and appends JSONL records | `SCHED_OTHER`; inherits the RT process affinity unless explicitly pinned. It is not a real-time thread |
+| HMI | `src/pallet_tilt/hmi.py` | FastAPI app served by `uvicorn --workers 1`: reads shared memory, serves `/`, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health`, and a browser UI with a WebSocket pull loop and a capture button | `${HMI_CPU}` (default CPU 0-1), `nice 10` |
 
 The Python reference in `src/pallet_tilt/rt_app.py` follows the same split:
 capture thread, geometry thread, watchdog thread, async writer, and optional
@@ -142,9 +142,16 @@ The same file header carries health information:
 
 The preview file has magic `0x50545056` (`PTPV`), a 64-byte header, and a
 1 MiB maximum JPEG payload. Its header carries sequence, timestamp, length,
-seqlock, and heartbeat. The defaults are `/dev/shm/pallet_tilt_result` and
-`/dev/shm/pallet_tilt_preview`, overridable with `PALLET_SHM_RESULT` and
-`PALLET_SHM_PREVIEW`.
+seqlock, and heartbeat. The capture control file has magic `0x50544350`
+(`PTCP`), layout version 1, a 32-byte header, and a 256-byte filename buffer
+(288 bytes total). It stores `request_id` at offset 8, `ack_id` at 16,
+`ack_state` at 24 (`0` pending, `1` saved, `2` error), `ack_path_len` at 28,
+and the filename at 32. The HMI writes `request_id`; the geometry thread reads
+it and attaches it to the next writer job; the writer thread saves the PNG and
+writes the matching acknowledgement. The defaults are
+`/dev/shm/pallet_tilt_result`, `/dev/shm/pallet_tilt_preview`, and
+`/dev/shm/pallet_tilt_capture`, overridable with `PALLET_SHM_RESULT`,
+`PALLET_SHM_PREVIEW`, and `PALLET_SHM_CAPTURE`.
 
 ## Real-time path rules
 
@@ -154,7 +161,9 @@ seqlock, and heartbeat. The defaults are `/dev/shm/pallet_tilt_result` and
    1920x1200 slots. The ring limit is 2 by default. The writer queue has 8 slots
    and recycles the oldest ready slot on overload, counting a drop.
 3. **No disk, JPEG, or formatting in the capture and geometry loops.** The
-   writer thread performs overlay, JPEG encoding, snapshots, and JSONL writes.
+   writer thread performs overlay, JPEG encoding, snapshots, capture PNG
+   encoding, and JSONL writes. A capture request adds only a shared-memory
+   atomic read and a writer-job flag; the camera path is unchanged.
 4. **Deadline and fail-safe.** The geometry thread computes latency from the
    post-retrieval capture timestamp to the decision timestamp. Latency above
    `rt.deadline_ms` (default 40 ms) increments `deadline_misses`, marks the

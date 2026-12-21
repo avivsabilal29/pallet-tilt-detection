@@ -46,6 +46,21 @@ fixed camera position.
 - Intrinsic calibration images for the lens if pixel-to-mm mapping is required,
   and a fixed working-distance geometry or homography for the camera view.
 
+### Collecting samples from the dashboard
+
+The dashboard **Capture photo** button saves a clean 1920x1200 PNG to
+`data/captures/`. Each file is named `capture_<UTC timestamp>.png`, for example
+`capture_20261221_052102_364Z.png`, with millisecond resolution. The image has
+no overlay, so it can be used directly for S5 measurements or S8 annotation and
+training. One click captures one frame; the button is disabled while the
+request is in flight.
+
+Keep a separate log that maps each capture timestamp to the reference
+measurement and the operator-assigned OK/NG label. Move or prune captures
+outside the runtime data directory when collecting large datasets, because the
+runtime writer writes every capture synchronously inside the non-RT writer
+thread.
+
 ### Production flow
 
 ```mermaid

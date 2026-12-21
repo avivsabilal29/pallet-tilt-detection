@@ -17,11 +17,17 @@ under `docs/` has its own README explaining the files in that folder.
   verdict calculation, watchdog, shared-memory publication, and asynchronous
   logging.
 - **Python reference and HMI**: FastAPI/uvicorn web process serving the
-  dashboard, WebSocket preview pull, MJPEG fallback, `/status`,
-  and `/health`; Python geometry and `rt_app` remain the behavioral reference
-  and fallback runtime.
+  dashboard, WebSocket preview pull, MJPEG fallback, a Capture photo button
+  with `/capture` and `/captures/<filename>`, `/status`, and `/health`;
+  Python geometry and `rt_app` remain the behavioral reference and fallback
+  runtime.
 - **Shared-memory contract**: fixed `FrameResult v1` result layout, health
-  header, and preview JPEG slot with golden tests in Python and C++.
+  header, preview JPEG slot, and capture request/ack slot with golden tests in
+  Python and C++.
+- **Dataset capture**: the HMI button requests a clean full-resolution
+  1920x1200 PNG from the RT writer and saves it as
+  `data/captures/capture_<UTC timestamp>.png` without overlay; the capture
+  request adds no camera work to the RT loops.
 - **Portable Docker deployment**: multi-stage image, Compose runtime and dev
   overlays, build/export/load/run scripts, and offline tar transfer to a clean
   Ubuntu host.
@@ -37,14 +43,16 @@ under `docs/` has its own README explaining the files in that folder.
 
 ## Current status
 
-Status is from 2026-12-21 at commit `f643e33`.
+Status is from 2026-12-21.
 
 - **Supported target:** Ubuntu 24.04 LTS amd64 with Docker Engine and Compose v2.
   Windows 11 plus Docker Desktop was dropped on 2026-12-21.
 - **Completed and validated:** S0 Docker skeleton and probe, S1 camera NIC
   bootstrap, R0 camera link gate on the NUC, S2 Python reference pipeline, S3
   HMI and shared-memory contract, R1 Python RT hardening, R3 C++ `rt-core`
-  600-frame latency gate, and S6 portable image move to the clean NUC.
+  600-frame latency gate, S6 portable image move to the clean NUC, and
+  HMI full-resolution photo capture with timestamped PNG output under
+  `data/captures/`.
 - **Partial:** R2 soak and fault injection scripts exist; `disk_fill` passed in
   a 12 MB tmpfs. A C++ 24-hour soak ran for 7.88 hours and was paused for NUC
   relocation after 706,329 frames, with 0 missed frames and 0 deadline misses in
@@ -88,7 +96,7 @@ configuration, host tuning, probe, offline move, and troubleshooting guide is
 ├── README.md                    # project overview and documentation entry point
 ├── configs/
 │   └── default.yaml             # camera, pipeline, RT, HMI, and data settings
-├── data/                        # runtime data: logs, snapshots, calibration, models (not committed)
+├── data/                        # runtime data: logs, snapshots, captures, calibration, models (not committed)
 ├── docker/                      # entrypoint, runtime supervisor, dev supervisor
 ├── docs/
 │   ├── README.md                # documentation index, reading order, sync rules

@@ -75,6 +75,7 @@ Meaning of the Compose environment variables:
 | `RT_FAULT_CONTROL_FILE` | empty | Optional fault-control JSON path passed to `rt-core` |
 | `PALLET_SHM_RESULT` | `/dev/shm/pallet_tilt_result` | Shared result file path; must match between RT and HMI |
 | `PALLET_SHM_PREVIEW` | `/dev/shm/pallet_tilt_preview` | Shared preview file path; must match between RT and HMI |
+| `PALLET_SHM_CAPTURE` | `/dev/shm/pallet_tilt_capture` | Shared capture request/ack path; must match between RT and HMI |
 
 The fallback values in the repository are for development; always set
 `CAMERA_IFACE_MAC` and the packet size appropriate for the target NIC.
@@ -142,6 +143,17 @@ frontend build and needs no X11 server.
 | `/mjpeg` | MJPEG fallback stream from the latest preview frame |
 | `/status` | Current verdict, `tilt_deg`, `offset_px`, `fps`, `latency_ms`, `state`, counters, and `seq` |
 | `/health` | HTTP 200 when the RT heartbeat is alive and the frame is fresh; HTTP 503 otherwise |
+| `/capture` | `POST` request for one full-resolution still image; returns the saved filename and `/captures/<filename>` URL |
+| `/captures/<filename>` | Serves a saved capture PNG as an attachment for download |
+
+The dashboard has a **Capture photo** button. A click sends `POST /capture`;
+the HMI writes a request ID to `/dev/shm/pallet_tilt_capture`, the RT geometry
+thread attaches that request to the next writer job, and the writer thread
+encodes and saves a clean, full-resolution 1920x1200 PNG. The file is stored in
+`/app/data/captures/` with a UTC timestamp filename such as
+`capture_20261221_052102_364Z.png` and has no overlay. The button is disabled
+while a request is in flight and re-enables after success, failure, or timeout.
+A second concurrent request returns HTTP 409. The HMI never opens the camera.
 
 Examples:
 
@@ -149,6 +161,8 @@ Examples:
 curl -s "http://192.168.1.8:8080/status" | python3 -m json.tool
 curl -fsS "http://192.168.1.8:8080/health"
 curl -fsS "http://127.0.0.1:8080/mjpeg" -o /tmp/stream.bin
+curl -fsS -X POST "http://192.168.1.8:8080/capture"
+curl -fsS -OJ "http://192.168.1.8:8080/captures/<filename>.png"
 ```
 
 `/status` reports `state` values `RUNNING`, `DEGRADED`, or `NO_DATA`. A
@@ -189,7 +203,7 @@ Configuration groups in `configs/default.yaml`:
 | `pipeline` | `roi_top: [0,0,1920,1200]`, `roi_side: [0,0,1920,1200]`, `max_tilt_deg: 1.0`, `max_offset_px: 20.0` |
 | `rt` | `ring_depth: 2`, `deadline_ms: 40`, `cpu_capture: 2`, `cpu_geometry: 3`, `writer_queue_depth: 8`, `frame_timeout_ms: 2000` |
 | `hmi` | `port: 8080`, `pull_interval_ms: 66`, `preview_size: [960, 600]`, `jpeg_quality: 80` |
-| `data` | `dir: /app/data`, `log_file: logs/detections.jsonl`, `snapshot_dir: snapshots` |
+| `data` | `dir: /app/data`, `log_file: logs/detections.jsonl`, `snapshot_dir: snapshots`, `capture_dir: captures` |
 
 Quote enum values such as `"On"` and `"Off"` in YAML; PyYAML 1.1 reads
 unquoted `On`/`Off` as booleans and can fail trigger validation. The thresholds
@@ -309,15 +323,19 @@ container and default host locations:
 |---|---|
 | Detection JSONL | `/app/data/logs/detections.jsonl` |
 | Full-resolution snapshots | `/app/data/snapshots/ng_<seq>_<UTC timestamp>.png` for NG and FAILSAFE |
+| Full-resolution captures | `/app/data/captures/capture_<UTC timestamp>.png` from the HMI button or `POST /capture` |
 | Preview JPEG shared memory | `/dev/shm/pallet_tilt_preview` (1 MiB payload slot) |
 | Result and health shared memory | `/dev/shm/pallet_tilt_result` (176 bytes) |
+| Capture request/ack shared memory | `/dev/shm/pallet_tilt_capture` (288 bytes) |
 | Configuration | `/app/configs/default.yaml` |
 
 The C++ JSONL record includes timestamp, version, seq, capture/decision
 timestamps, tilt, offsets, verdict, reason, reason text, latency, state,
 exposure, gain, ROI, and snapshot path. The writer writes snapshots only for
 NG and FAILSAFE verdicts; OK frames update the preview and JSONL. Do not use
-the NG snapshot directory as a complete training dataset.
+the NG snapshot directory as a complete training dataset. Captures are
+separate: they are clean full-frame PNGs for dataset work and are written only
+when requested from the HMI.
 
 ## Tests and check tools
 

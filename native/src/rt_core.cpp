@@ -216,11 +216,16 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
 
     ResultWriter result_writer(result_path);
     PreviewWriter preview_writer(preview_path);
+    const char* capture_env = std::getenv("PALLET_SHM_CAPTURE");
+    const std::string capture_path =
+        (capture_env != nullptr && capture_env[0] != '\0') ? capture_env
+                                                           : "/dev/shm/pallet_tilt_capture";
+    CaptureControl capture_control(capture_path);
     SpscRing<FrameView, 8> ring;
     WriterQueue writer_queue(config.rt.writer_queue_depth, kSensorHeight, kSensorWidth);
     Watchdog watchdog(config.rt.deadline_ms, config.rt.frame_timeout_ms);
     RunStats stats;
-    LogWriter log_writer(config, data_dir, preview_writer, writer_queue);
+    LogWriter log_writer(config, data_dir, preview_writer, writer_queue, &capture_control);
     std::optional<FaultState> fault_state;
     if (!fault_control_file.empty()) {
         fault_state.emplace();
@@ -246,9 +251,10 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
 
     result_writer.write_health(kResultStateRunning, 0, 0, 0, 0, 0);
     std::fprintf(stderr,
-                 "rt: start result=%s preview=%s data=%s frames=%d duration_s=%.1f "
+                 "rt: start result=%s preview=%s capture=%s data=%s frames=%d duration_s=%.1f "
                  "deadline_ms=%.1f ring_depth=%d writer_queue_depth=%d\n",
-                 result_path.c_str(), preview_path.c_str(), data_dir.c_str(), frames_limit,
+                 result_path.c_str(), preview_path.c_str(), capture_path.c_str(),
+                 data_dir.c_str(), frames_limit,
                  duration_s, config.rt.deadline_ms, config.rt.ring_depth,
                  config.rt.writer_queue_depth);
 
@@ -345,6 +351,8 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
         camera.close();
     };
 
+    std::uint64_t last_capture_request_id = 0;
+
     auto geometry_loop = [&]() {
         configure_thread(config.rt.cpu_geometry, 80, "geometry");
         PipelineBuffers buffers;
@@ -411,8 +419,18 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
             result_writer.write_result(result);
 
             bool dropped = false;
-            WriterJob* job = writer_queue.acquire(dropped);
+            std::uint64_t dropped_capture_request = 0;
+            WriterJob* job = writer_queue.acquire(dropped, &dropped_capture_request);
+            if (dropped_capture_request != 0) {
+                capture_control.write_ack(dropped_capture_request, false, "");
+            }
             if (job != nullptr) {
+                bool capture_enqueued = false;
+                const std::uint64_t capture_request = capture_control.request_id();
+                if (capture_request != 0 && capture_request != last_capture_request_id) {
+                    job->capture_request_id = capture_request;
+                    capture_enqueued = true;
+                }
                 job->seq = view.seq;
                 job->ts_capture_ns = view.ts_capture_ns;
                 job->ts_decision_ns = ts_decision_ns;
@@ -451,6 +469,9 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
                 job->gain = stats.gain.load(std::memory_order_relaxed);
                 job->roi = roi;
                 writer_queue.publish(job);
+                if (capture_enqueued) {
+                    last_capture_request_id = capture_request;
+                }
             } else {
                 dropped = true;
             }
@@ -525,13 +546,14 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
     publish_health();
     std::fprintf(stderr,
                  "rt: selesai captured_seq=%llu processed=%llu logged=%llu snapshots=%llu "
-                 "ring_dropped=%llu writer_dropped=%llu deadline_misses=%llu state=%s "
-                 "writer_errors=%llu\n",
+                 "captures=%llu ring_dropped=%llu writer_dropped=%llu deadline_misses=%llu "
+                 "state=%s writer_errors=%llu\n",
                  static_cast<unsigned long long>(
                      stats.captured_seq.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(stats.processed.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(log_writer.logged()),
                  static_cast<unsigned long long>(log_writer.snapshots()),
+                 static_cast<unsigned long long>(log_writer.captures()),
                  static_cast<unsigned long long>(ring_dropped.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(writer_queue.dropped()),
                  static_cast<unsigned long long>(watchdog.deadline_misses()),

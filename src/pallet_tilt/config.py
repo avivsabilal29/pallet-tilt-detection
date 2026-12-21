@@ -95,6 +95,7 @@ class DataConfig:
     dir: str
     log_file: str
     snapshot_dir: str
+    capture_dir: str = "captures"
 
 
 @dataclass(frozen=True)
@@ -323,10 +324,16 @@ def _parse_hmi(raw: Any) -> HmiConfig:
 
 def _parse_data(raw: Any) -> DataConfig:
     data = _mapping(raw, "data")
+    capture_dir = (
+        _as_str(data["capture_dir"], "data.capture_dir")
+        if "capture_dir" in data
+        else "captures"
+    )
     return DataConfig(
         dir=_as_str(_get(data, "dir", "data"), "data.dir"),
         log_file=_as_str(_get(data, "log_file", "data"), "data.log_file"),
         snapshot_dir=_as_str(_get(data, "snapshot_dir", "data"), "data.snapshot_dir"),
+        capture_dir=capture_dir,
     )
 
 

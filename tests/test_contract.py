@@ -197,3 +197,57 @@ def test_reason_code_bitmask():
         reason_code(evaluate(0.0, (0.0, 0.0), thresholds, failsafe=True), thresholds)
         == REASON_FAILSAFE
     )
+
+
+def test_capture_control_layout_and_request_ack_roundtrip(tmp_path):
+    assert shm.CAPTURE_MAGIC == 0x50544350
+    assert shm.CAPTURE_LAYOUT_VERSION == 1
+    assert shm.CAPTURE_SHM_SIZE == 32 + 256
+    assert shm.CAPTURE_REQUEST_ID_OFFSET == 8
+    assert shm.CAPTURE_ACK_ID_OFFSET == 16
+    assert shm.CAPTURE_ACK_STATE_OFFSET == 24
+    assert shm.CAPTURE_ACK_PATH_LENGTH_OFFSET == 28
+    assert shm.CAPTURE_PATH_OFFSET == 32
+
+    path = tmp_path / "capture.shm"
+    with shm.CaptureControl(path, reset=True) as control:
+        assert control.read_request() == 0
+        ack = control.read_ack()
+        assert ack is not None
+        assert ack["ack_id"] == 0
+        assert ack["state"] == shm.CAPTURE_ACK_PENDING
+        assert ack["filename"] == ""
+
+        control.set_request(424242)
+        assert control.read_request() == 424242
+        ack = control.read_ack()
+        assert ack is not None and ack["ack_id"] == 0
+        assert ack["state"] == shm.CAPTURE_ACK_PENDING
+
+        filename = "capture_20261221_120000_123Z.png"
+        control.write_ack(424242, True, filename)
+        ack = control.read_ack()
+        assert ack is not None
+        assert ack["ack_id"] == 424242
+        assert ack["state"] == shm.CAPTURE_ACK_SAVED
+        assert ack["filename"] == filename
+
+        control.set_request(424243)
+        control.write_ack(424243, False)
+        ack = control.read_ack()
+        assert ack is not None
+        assert ack["ack_id"] == 424243
+        assert ack["state"] == shm.CAPTURE_ACK_ERROR
+        assert ack["filename"] == ""
+
+    with open(path, "r+b") as handle:
+        mm = mmap.mmap(handle.fileno(), shm.CAPTURE_SHM_SIZE)
+        try:
+            assert struct.unpack_from("<I", mm, 0)[0] == shm.CAPTURE_MAGIC
+            assert struct.unpack_from("<I", mm, 4)[0] == shm.CAPTURE_LAYOUT_VERSION
+            assert struct.unpack_from("<Q", mm, 8)[0] == 424243
+            assert struct.unpack_from("<Q", mm, 16)[0] == 424243
+            assert struct.unpack_from("<I", mm, 24)[0] == shm.CAPTURE_ACK_ERROR
+            assert struct.unpack_from("<I", mm, 28)[0] == 0
+        finally:
+            mm.close()

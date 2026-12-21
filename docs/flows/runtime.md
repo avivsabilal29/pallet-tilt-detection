@@ -16,10 +16,13 @@ flowchart LR
     GEO --> WQ["WriterQueue<br/>depth default 8, drop-oldest"]
     WQ --> LOGW["LogWriter thread<br/>SCHED_OTHER, non-RT"]
     LOGW --> PREV["PreviewWriter<br/>JPEG preview shared memory"]
-    LOGW --> DATA["data/logs/detections.jsonl<br/>data/snapshots/ng_*.png"]
+    LOGW --> DATA["data/logs/detections.jsonl<br/>data/snapshots/ng_*.png<br/>data/captures/capture_*.png"]
     RES --> HMI["HMI process<br/>FastAPI on CPU 0-1, nice 10"]
     PREV --> HMI
-    HMI --> UI["Browser UI<br/>/ws pull, /mjpeg fallback<br/>/status and /health"]
+    HMI -->|"POST /capture request"| CAPCTL["CaptureControl shared memory<br/>/dev/shm/pallet_tilt_capture"]
+    GEO -->|"read request id"| CAPCTL
+    LOGW -->|"write ack and filename"| CAPCTL
+    HMI --> UI["Browser UI<br/>/ws pull, /mjpeg fallback<br/>/status, /health, /capture"]
     WATCH["Watchdog thread<br/>CPU 0, SCHED_OTHER"] --> RES
     FAULT["Optional fault-control thread<br/>CPU 0, SCHED_OTHER"] -. "test requests" .-> CAP
     FAULT -. "test requests" .-> LOGW
@@ -70,8 +73,8 @@ not implemented in this repository yet.
 | Geometry | `native/src/geometry.cpp`, `src/pallet_tilt/geometry.py` | Detection results, ROI | `tilt_deg`, `offset_x_px`, `offset_y_px` | Offset is object center minus ROI center; optional `px_to_mm` after calibration |
 | Decision | `native/src/decision.cpp`, `src/pallet_tilt/decision.py` | Tilt, offset, thresholds | Verdict, reason text, reason bitmask | `OK` when both values exist and are within `max_tilt_deg` and `max_offset_px`; otherwise `NG`; missing geometry is `NO_DETECTION` |
 | Fail-safe | `native/src/watchdog.cpp`, `native/src/rt_core.cpp` | Measured latency, watchdog state | `FAILSAFE` verdict, `DEGRADED` state | Deadline overrun is strict `latency_ms > deadline_ms`; three good frames recover to `RUNNING` |
-| Publication | `native/src/shm.cpp`, `native/src/log_writer.cpp` | `FrameResultV1`, frame, writer job | Shared memory result, health header, preview slot, JSONL, snapshot | Result and health go to `/dev/shm/pallet_tilt_result`; preview to `/dev/shm/pallet_tilt_preview`; full-resolution snapshot only for `NG` and `FAILSAFE` |
-| Serving | `src/pallet_tilt/hmi.py` | Shared memory result and preview | Browser UI, `/ws`, `/mjpeg`, `/status`, `/health` | The HMI does not open the camera and does not block the RT process |
+| Publication | `native/src/shm.cpp`, `native/src/log_writer.cpp` | `FrameResultV1`, frame, writer job | Shared memory result, health header, preview slot, capture control, JSONL, snapshot, capture PNG | Result and health go to `/dev/shm/pallet_tilt_result`; preview to `/dev/shm/pallet_tilt_preview`; capture request/ack to `/dev/shm/pallet_tilt_capture`; full-resolution snapshot only for `NG` and `FAILSAFE`; clean full-resolution capture PNG for requested captures |
+| Serving | `src/pallet_tilt/hmi.py` | Shared memory result, preview, capture control | Browser UI, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health` | The HMI does not open the camera and does not block the RT process; capture requests are relayed to the writer thread |
 
 ## Timing, queues, and fault behavior
 
@@ -98,11 +101,13 @@ not implemented in this repository yet.
 
 | Endpoint | Behavior |
 |---|---|
-| `/` | HTML page with a `<video>` element. JavaScript opens `/ws`, sends a one-byte pull request every 66 ms, and draws received JPEG frames to a canvas stream |
+| `/` | HTML page with a `<video>` element and a capture button. JavaScript opens `/ws`, sends a one-byte pull request every 66 ms, draws received JPEG frames to a canvas stream, and sends `POST /capture` on button click |
 | `/ws` | WebSocket pull. The client sends a request byte; the server replies with 16 bytes containing big-endian `seq` and `ts_ns`, followed by JPEG bytes from the preview slot. If no preview exists, it sends 16 zero bytes |
 | `/mjpeg` | Multipart JPEG stream from the preview slot at `hmi.pull_interval_ms` (66 ms default) |
 | `/status` | JSON with `tilt_deg`, `offset_px`, `result`, `fps`, `timestamp`, `camera_connected`, `state`, `seq`, `latency_ms`, `age_ms`, `rt_alive`, `rt_state`, `missed`, `deadline_misses`, `writer_dropped`, `ring_depth`, `writer_queue` |
 | `/health` | HTTP 200 when the RT heartbeat is alive and the frame is fresh; otherwise HTTP 503 with `status=degraded` and the same diagnostic fields |
+| `/capture` | `POST` asks the RT writer for one full-resolution capture and waits for the shared-memory acknowledgement. Returns `{ok, filename, url}` on success, 409 while another capture is in progress, 503 when RT is not alive, and 504 on timeout |
+| `/captures/<filename>` | Serves a saved capture PNG from `data/captures/` as a download; invalid or missing names return 404 |
 
 The HMI classifies state from the shared heartbeat and result timestamp:
 `NO_DATA` when the preview heartbeat is stale, `DEGRADED` when the RT health

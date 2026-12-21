@@ -44,9 +44,12 @@ int WriterQueue::slot_index(WriterJob* job) const {
     return static_cast<int>(offset);
 }
 
-WriterJob* WriterQueue::acquire(bool& dropped) {
+WriterJob* WriterQueue::acquire(bool& dropped, std::uint64_t* dropped_capture_request) {
     std::lock_guard<std::mutex> guard(mutex_);
     dropped = false;
+    if (dropped_capture_request != nullptr) {
+        *dropped_capture_request = 0;
+    }
     int index;
     if (free_.empty()) {
         if (ready_.empty()) {
@@ -56,6 +59,10 @@ WriterJob* WriterQueue::acquire(bool& dropped) {
         ready_.erase(ready_.begin());
         dropped = true;
         dropped_.fetch_add(1, std::memory_order_relaxed);
+        if (dropped_capture_request != nullptr) {
+            *dropped_capture_request =
+                slots_[static_cast<std::size_t>(index)].capture_request_id;
+        }
     } else {
         index = free_.back();
         free_.pop_back();
@@ -78,6 +85,7 @@ WriterJob* WriterQueue::acquire(bool& dropped) {
     job.state.fill('\0');
     job.exposure_us = 0.0;
     job.gain = 0;
+    job.capture_request_id = 0;
     return &job;
 }
 
@@ -148,6 +156,37 @@ std::string snapshot_stamp_now() {
     return buffer;
 }
 
+std::string capture_stamp_now() {
+    using namespace std::chrono;
+    const auto now = system_clock::now();
+    const auto ms = duration_cast<milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t seconds = system_clock::to_time_t(now);
+    std::tm utc{};
+    gmtime_r(&seconds, &utc);
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%04d%02d%02d_%02d%02d%02d_%03dZ",
+                  utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min,
+                  utc.tm_sec, static_cast<int>(ms.count()));
+    return buffer;
+}
+
+std::string capture_filename_now(const fs::path& capture_dir) {
+    const std::string stamp = capture_stamp_now();
+    for (int suffix = 0; suffix < 1000; ++suffix) {
+        char filename[128];
+        if (suffix == 0) {
+            std::snprintf(filename, sizeof(filename), "capture_%s.png", stamp.c_str());
+        } else {
+            std::snprintf(filename, sizeof(filename), "capture_%s_%03d.png", stamp.c_str(),
+                          suffix);
+        }
+        if (!fs::exists(capture_dir / filename)) {
+            return filename;
+        }
+    }
+    throw std::runtime_error("kapasitas nama file capture penuh");
+}
+
 const char* result_name(int verdict) {
     switch (verdict) {
         case 0:
@@ -181,13 +220,15 @@ cv::Scalar color_for(int verdict) {
 }  // namespace
 
 LogWriter::LogWriter(const Config& config, const std::string& data_dir, PreviewWriter& preview,
-                     WriterQueue& queue)
+                     WriterQueue& queue, CaptureControl* capture_control)
     : config_(config),
       data_dir_(data_dir),
       log_path_((fs::path(data_dir) / config.data.log_file).string()),
       snapshot_dir_((fs::path(data_dir) / config.data.snapshot_dir).string()),
+      capture_dir_((fs::path(data_dir) / config.data.capture_dir).string()),
       preview_(preview),
-      queue_(queue) {
+      queue_(queue),
+      capture_control_(capture_control) {
     const std::size_t preview_bytes =
         static_cast<std::size_t>(config.hmi.preview_width) * static_cast<std::size_t>(config.hmi.preview_height) * 3;
     jpeg_buffer_.reserve(std::max<std::size_t>(preview_bytes / 4, 64 * 1024));
@@ -334,6 +375,40 @@ void LogWriter::process(const WriterJob& job) {
         throw std::runtime_error("frame writer kosong");
     }
     draw_overlay(job, base);
+
+    if (job.capture_request_id != 0 && capture_control_ != nullptr) {
+        try {
+            cv::Mat capture;
+            to_bgr(job.frame, config_.camera.pixel_format, capture);
+            if (capture.data == nullptr) {
+                throw std::runtime_error("frame capture kosong");
+            }
+            fs::create_directories(capture_dir_);
+            const std::string filename = capture_filename_now(fs::path(capture_dir_));
+            const fs::path final_path = fs::path(capture_dir_) / filename;
+            const fs::path tmp_path = final_path.string() + ".tmp";
+            std::vector<unsigned char> png;
+            if (!cv::imencode(".png", capture, png)) {
+                throw std::runtime_error("gagal encode PNG capture");
+            }
+            std::ofstream output(tmp_path, std::ios::binary);
+            if (!output) {
+                throw std::runtime_error("tidak bisa membuka file capture sementara");
+            }
+            output.write(reinterpret_cast<const char*>(png.data()),
+                         static_cast<std::streamsize>(png.size()));
+            output.close();
+            if (!output) {
+                throw std::runtime_error("gagal menulis capture sementara");
+            }
+            fs::rename(tmp_path, final_path);
+            capture_control_->write_ack(job.capture_request_id, true, filename);
+            captures_.fetch_add(1, std::memory_order_relaxed);
+        } catch (const std::exception& exc) {
+            capture_control_->write_ack(job.capture_request_id, false, "");
+            std::fprintf(stderr, "capture error: %s\n", exc.what());
+        }
+    }
 
     cv::Mat preview;
     cv::resize(base, preview,
