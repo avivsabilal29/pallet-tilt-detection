@@ -96,6 +96,7 @@ class DataConfig:
     log_file: str
     snapshot_dir: str
     capture_dir: str = "captures"
+    profile_dir: str = "camera"
 
 
 @dataclass(frozen=True)
@@ -329,11 +330,20 @@ def _parse_data(raw: Any) -> DataConfig:
         if "capture_dir" in data
         else "captures"
     )
+    profile_dir = (
+        _as_str(data["profile_dir"], "data.profile_dir")
+        if "profile_dir" in data
+        else "camera"
+    )
+    profile_path = Path(profile_dir)
+    if profile_path.is_absolute() or ".." in profile_path.parts:
+        raise ConfigError("data.profile_dir harus subdirektori relatif data.dir")
     return DataConfig(
         dir=_as_str(_get(data, "dir", "data"), "data.dir"),
         log_file=_as_str(_get(data, "log_file", "data"), "data.log_file"),
         snapshot_dir=_as_str(_get(data, "snapshot_dir", "data"), "data.snapshot_dir"),
         capture_dir=capture_dir,
+        profile_dir=profile_dir,
     )
 
 

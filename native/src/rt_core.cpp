@@ -221,6 +221,16 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
         (capture_env != nullptr && capture_env[0] != '\0') ? capture_env
                                                            : "/dev/shm/pallet_tilt_capture";
     CaptureControl capture_control(capture_path);
+    const char* settings_env = std::getenv("PALLET_SHM_SETTINGS");
+    const std::string settings_path =
+        (settings_env != nullptr && settings_env[0] != '\0') ? settings_env
+                                                             : "/dev/shm/pallet_tilt_settings";
+    SettingsControl settings_control(settings_path);
+    const std::uint64_t settings_generation =
+        std::max<std::uint64_t>(settings_control.generation() + 1, monotonic_ns());
+    settings_control.initialize(settings_generation);
+    const std::string profile_dir =
+        (std::filesystem::path(data_dir) / config.data.profile_dir).string();
     SpscRing<FrameView, 8> ring;
     WriterQueue writer_queue(config.rt.writer_queue_depth, kSensorHeight, kSensorWidth);
     Watchdog watchdog(config.rt.deadline_ms, config.rt.frame_timeout_ms);
@@ -257,21 +267,36 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
                  data_dir.c_str(), frames_limit,
                  duration_s, config.rt.deadline_ms, config.rt.ring_depth,
                  config.rt.writer_queue_depth);
+    std::fprintf(stderr, "rt: settings mailbox=%s generation=%llu profile_dir=%s\n",
+                 settings_path.c_str(),
+                 static_cast<unsigned long long>(settings_generation), profile_dir.c_str());
 
     std::vector<FrameSlot> slots(kCaptureSlotCount);
     for (auto& slot : slots) {
         slot.data.resize(static_cast<std::size_t>(kSensorWidth) * kSensorHeight);
     }
 
+    std::uint64_t last_settings_request_id = 0;
+
     auto capture_loop = [&]() {
         configure_thread(config.rt.cpu_capture, 90, "capture");
         Camera camera;
         std::uint64_t seq = 0;
         while (!stop_requested()) {
+            reject_pending_settings_request(settings_control, settings_generation,
+                                            last_settings_request_id);
             try {
-                camera.open(config.camera);
+                camera.open(config.camera, profile_dir);
                 stats.exposure_us.store(camera.exposure_us(), std::memory_order_relaxed);
                 stats.gain.store(camera.gain_raw(), std::memory_order_relaxed);
+                SettingsNodeBackend* settings_backend = camera.settings_nodes();
+                SettingsSnapshotCache settings_snapshot{};
+                int stats_refresh_countdown = 0;
+                if (settings_backend != nullptr) {
+                    rebuild_settings_snapshot(settings_control, *settings_backend,
+                                              camera.device_info(), settings_generation,
+                                              monotonic_ns(), settings_snapshot);
+                }
                 std::fprintf(stderr,
                              "rt: camera ready exposure_us=%.1f gain=%d trigger=%s/%s\n",
                              camera.exposure_us(), camera.gain_raw(),
@@ -326,6 +351,31 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
                             std::fprintf(stderr, "rt: FAULT tidak dikenal: %s\n", kind.c_str());
                         }
                     }
+                    if (settings_backend != nullptr) {
+                        const SettingsRequestResult settings_result = handle_settings_request(
+                            settings_control, *settings_backend, settings_generation,
+                            config.camera.fps_cap, last_settings_request_id, settings_snapshot);
+                        if (settings_result == SettingsRequestResult::kApplied) {
+                            double actual_exposure = 0.0;
+                            if (settings_backend->read_double("ExposureTimeAbs", actual_exposure)) {
+                                stats.exposure_us.store(actual_exposure,
+                                                        std::memory_order_relaxed);
+                            }
+                            std::int64_t actual_gain = 0;
+                            if (settings_backend->read_int("GainRaw", actual_gain)) {
+                                stats.gain.store(static_cast<int>(actual_gain),
+                                                 std::memory_order_relaxed);
+                            }
+                            stats_refresh_countdown = 2;
+                        } else if (stats_refresh_countdown > 0) {
+                            --stats_refresh_countdown;
+                            if (stats_refresh_countdown == 0) {
+                                refresh_settings_frame_stats(settings_control, *settings_backend,
+                                                             settings_generation, monotonic_ns(),
+                                                             settings_snapshot);
+                            }
+                        }
+                    }
                     camera.trigger();
                     slot_index = (slot_index + 1) % kCaptureSlotCount;
                     FrameSlot* next = &slots[slot_index];
@@ -346,7 +396,15 @@ int run_rt(int argc, char** argv, const std::string& config_path, const std::str
                              exc.what(), reconnect_delay);
             }
             camera.close();
-            wait_stop_ms(stop, static_cast<int>(std::max(0.1, reconnect_delay) * 1000.0));
+            const auto reconnect_until =
+                std::chrono::steady_clock::now() +
+                std::chrono::milliseconds(
+                    static_cast<int>(std::max(0.1, reconnect_delay) * 1000.0));
+            while (!stop_requested() && std::chrono::steady_clock::now() < reconnect_until) {
+                reject_pending_settings_request(settings_control, settings_generation,
+                                                last_settings_request_id);
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
         }
         camera.close();
     };

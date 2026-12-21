@@ -72,6 +72,7 @@ struct DataConfig {
     std::string log_file = "logs/detections.jsonl";
     std::string snapshot_dir = "snapshots";
     std::string capture_dir = "captures";
+    std::string profile_dir = "camera";
 };
 
 struct Config {

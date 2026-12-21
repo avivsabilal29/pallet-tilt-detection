@@ -43,3 +43,4 @@ data:
   log_file: logs/detections.jsonl
   snapshot_dir: snapshots
   capture_dir: captures
+  profile_dir: camera

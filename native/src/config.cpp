@@ -180,6 +180,13 @@ Config load_config(const std::string& path) {
     cfg.data.capture_dir = data["capture_dir"]
                                ? as_string(data["capture_dir"], "data.capture_dir")
                                : "captures";
+    cfg.data.profile_dir = data["profile_dir"]
+                               ? as_string(data["profile_dir"], "data.profile_dir")
+                               : "camera";
+    if (cfg.data.profile_dir.empty() || cfg.data.profile_dir[0] == '/' ||
+        cfg.data.profile_dir.find("..") != std::string::npos) {
+        fail("data.profile_dir harus subdirektori relatif data.dir");
+    }
     return cfg;
 }
 

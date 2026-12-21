@@ -27,6 +27,8 @@ services:
       RT_CPU_GEOMETRY: "${RT_CPU_GEOMETRY:-3}"
       HMI_CPU: "${HMI_CPU:-0-1}"
       PALLET_CAM_PACKET_SIZE: "${PALLET_CAM_PACKET_SIZE:-1476}"
+      PALLET_SHM_SETTINGS: "${PALLET_SHM_SETTINGS:-/dev/shm/pallet_tilt_settings}"
+      PALLET_SHM_CAPTURE: "${PALLET_SHM_CAPTURE:-/dev/shm/pallet_tilt_capture}"
       RT_FAULT_CONTROL_FILE: "${RT_FAULT_CONTROL_FILE:-}"
     restart: unless-stopped
     healthcheck:

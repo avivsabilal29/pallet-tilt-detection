@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
 
 namespace pallet {
@@ -62,8 +64,244 @@ void try_float(GenApi::INodeMap& nodes, const char* name, double value) {
 
 }  // namespace
 
+class PylonSettingsNodeMap : public SettingsNodeBackend {
+  public:
+    void set(GenApi::INodeMap* nodes) { nodes_ = nodes; }
+
+    bool contains(const char* node) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CNodePtr value = nodes_->GetNode(node);
+            return value && GenApi::IsAvailable(value);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool is_writable(const char* node) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CNodePtr value = nodes_->GetNode(node);
+            return value && GenApi::IsWritable(value);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool read_double(const char* node, double& value) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CFloatPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsReadable(ptr)) {
+                return false;
+            }
+            value = ptr->GetValue();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool read_int(const char* node, std::int64_t& value) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CIntegerPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsReadable(ptr)) {
+                return false;
+            }
+            value = ptr->GetValue();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool read_bool(const char* node, bool& value) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CBooleanPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsReadable(ptr)) {
+                return false;
+            }
+            value = ptr->GetValue();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool read_enum(const char* node, char* value, std::size_t capacity) const override {
+        if (nodes_ == nullptr || node == nullptr || value == nullptr || capacity == 0) {
+            return false;
+        }
+        try {
+            GenApi::CEnumerationPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsReadable(ptr)) {
+                return false;
+            }
+            const std::string current = ptr->ToString().c_str();
+            std::snprintf(value, capacity, "%s", current.c_str());
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool enum_allowed(const char* node, const char* symbol) const override {
+        if (nodes_ == nullptr || node == nullptr || symbol == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CEnumerationPtr ptr = nodes_->GetNode(node);
+            if (!ptr) {
+                return false;
+            }
+            GenApi::StringList_t symbols;
+            ptr->GetSymbolics(symbols);
+            for (const auto& entry : symbols) {
+                if (std::strcmp(entry.c_str(), symbol) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool get_bounds(const char* node, double& min_value, double& max_value,
+                    double& increment) const override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CIntegerPtr integer = nodes_->GetNode(node);
+            if (integer) {
+                min_value = static_cast<double>(integer->GetMin());
+                max_value = static_cast<double>(integer->GetMax());
+                try {
+                    increment = static_cast<double>(integer->GetInc());
+                } catch (...) {
+                    increment = 0.0;
+                }
+                return true;
+            }
+        } catch (...) {
+        }
+        try {
+            GenApi::CFloatPtr floating = nodes_->GetNode(node);
+            if (floating) {
+                min_value = floating->GetMin();
+                max_value = floating->GetMax();
+                try {
+                    increment = floating->GetInc();
+                } catch (...) {
+                    increment = 0.0;
+                }
+                return true;
+            }
+        } catch (...) {
+        }
+        return false;
+    }
+
+    bool write_double(const char* node, double value) override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CFloatPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsWritable(ptr)) {
+                return false;
+            }
+            ptr->SetValue(value);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool write_int(const char* node, std::int64_t value) override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CIntegerPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsWritable(ptr)) {
+                return false;
+            }
+            ptr->SetValue(value);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool write_bool(const char* node, bool value) override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CBooleanPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsWritable(ptr)) {
+                return false;
+            }
+            ptr->SetValue(value);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool write_enum(const char* node, const char* symbol) override {
+        if (nodes_ == nullptr || node == nullptr || symbol == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CEnumerationPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsWritable(ptr)) {
+                return false;
+            }
+            ptr->FromString(symbol);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool execute_command(const char* node) override {
+        if (nodes_ == nullptr || node == nullptr) {
+            return false;
+        }
+        try {
+            GenApi::CCommandPtr ptr = nodes_->GetNode(node);
+            if (!ptr || !GenApi::IsWritable(ptr)) {
+                return false;
+            }
+            ptr->Execute();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+  private:
+    GenApi::INodeMap* nodes_ = nullptr;
+};
+
 struct Camera::Impl {
     Pylon::CInstantCamera camera;
+    PylonSettingsNodeMap nodes;
     bool open = false;
     bool grabbing = false;
 };
@@ -107,7 +345,11 @@ std::vector<DeviceSummary> Camera::enumerate() {
 
 bool Camera::is_open() const { return impl_ != nullptr && impl_->open; }
 
-void Camera::open(const CameraConfig& config) {
+SettingsNodeBackend* Camera::settings_nodes() {
+    return impl_ == nullptr ? nullptr : &impl_->nodes;
+}
+
+void Camera::open(const CameraConfig& config, const std::string& profile_dir) {
     close();
     Pylon::CTlFactory& factory = Pylon::CTlFactory::GetInstance();
     Pylon::DeviceInfoList_t devices;
@@ -134,6 +376,51 @@ void Camera::open(const CameraConfig& config) {
     impl_->camera.Attach(factory.CreateDevice(chosen));
     impl_->camera.Open();
     impl_->open = true;
+    GenApi::INodeMap& node_map = impl_->camera.GetNodeMap();
+    impl_->nodes.set(&node_map);
+    try {
+        const auto& info = impl_->camera.GetDeviceInfo();
+        std::snprintf(device_info_.model, sizeof(device_info_.model), "%s",
+                      info.GetModelName().c_str());
+        std::snprintf(device_info_.serial, sizeof(device_info_.serial), "%s",
+                      info.GetSerialNumber().c_str());
+        std::string firmware;
+        try {
+            firmware = info.GetDeviceVersion().c_str();
+        } catch (...) {
+        }
+        try {
+            GenApi::CStringPtr fw = node_map.GetNode("DeviceFirmwareVersion");
+            if (fw && GenApi::IsReadable(fw)) {
+                const std::string node_fw = fw->GetValue().c_str();
+                if (!node_fw.empty()) {
+                    firmware = node_fw;
+                }
+            }
+        } catch (...) {
+        }
+        std::snprintf(device_info_.firmware, sizeof(device_info_.firmware), "%s",
+                      firmware.c_str());
+    } catch (...) {
+        std::snprintf(device_info_.model, sizeof(device_info_.model), "%s", "unknown");
+        std::snprintf(device_info_.serial, sizeof(device_info_.serial), "%s", "unknown");
+        std::snprintf(device_info_.firmware, sizeof(device_info_.firmware), "%s", "unknown");
+    }
+    SettingsProfile profile;
+    bool profile_loaded = false;
+    if (!profile_dir.empty()) {
+        profile_loaded = load_camera_profile(profile_dir, device_info_.serial,
+                                              device_info_.model, config.fps_cap, profile);
+        if (profile_loaded) {
+            std::fprintf(stderr,
+                         "rt: settings profile source=%s id=%s revision=%d entries=%u\n",
+                         profile.source == SettingsProfileSource::kLastGood ? "last_good"
+                                                                           : "active",
+                         profile.profile_id, profile.revision, profile.count);
+        } else {
+            std::fprintf(stderr, "rt: settings profile fallback YAML: %s\n", profile.note);
+        }
+    }
     try {
         const bool buffers_ok = impl_->camera.MaxNumBuffer.TrySetValue(20);
         std::fprintf(stderr, "rt: MaxNumBuffer set=%d value=%lld\n", buffers_ok ? 1 : 0,
@@ -173,6 +460,26 @@ void Camera::open(const CameraConfig& config) {
     exposure_us_ = config.runtime_locks.exposure_us;
     gain_raw_ = config.runtime_locks.gain_raw;
 
+    if (profile_loaded) {
+        SettingsApplyOutcome profile_outcome;
+        if (apply_camera_profile(impl_->nodes, profile, config.fps_cap, profile_outcome)) {
+            std::fprintf(stderr, "rt: settings profile applied revision=%d entries=%u\n",
+                         profile.revision, profile_outcome.entry_count);
+        } else {
+            std::fprintf(stderr,
+                         "rt: settings profile apply gagal code=%u; fallback runtime_locks YAML\n",
+                         profile_outcome.error_code);
+        }
+    }
+    double actual_exposure = 0.0;
+    if (impl_->nodes.read_double("ExposureTimeAbs", actual_exposure)) {
+        exposure_us_ = actual_exposure;
+    }
+    std::int64_t actual_gain = 0;
+    if (impl_->nodes.read_int("GainRaw", actual_gain)) {
+        gain_raw_ = static_cast<int>(actual_gain);
+    }
+
     impl_->camera.StartGrabbing(Pylon::GrabStrategy_OneByOne, Pylon::GrabLoop_ProvidedByUser);
     impl_->grabbing = true;
 }
@@ -200,6 +507,7 @@ void Camera::close() {
         }
     } catch (...) {
     }
+    impl_->nodes.set(nullptr);
     impl_->open = false;
 }
 
