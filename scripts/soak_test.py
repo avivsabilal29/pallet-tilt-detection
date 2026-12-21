@@ -323,6 +323,229 @@ def http_get_json(url: str, timeout: float = 2.0) -> tuple[int | None, dict]:
         return None, {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def http_post_json(url: str, payload: dict, timeout: float = 2.0) -> tuple[int | None, dict]:
+    body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                data = {"raw": raw[:200].decode("utf-8", errors="replace")}
+            return response.status, data if isinstance(data, dict) else {"value": data}
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read()
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except ValueError:
+                data = {"raw": raw[:200].decode("utf-8", errors="replace")}
+            return exc.code, data if isinstance(data, dict) else {"value": data}
+        except Exception as inner:
+            return exc.code, {"error": f"{type(inner).__name__}: {inner}"}
+    except Exception as exc:
+        return None, {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def align_numeric_value(spec: dict, raw: float) -> int | float:
+    kind = int(spec.get("kind", 1))
+    minimum = float(spec.get("min", 0.0))
+    maximum = float(spec.get("max", 0.0))
+    increment = float(spec.get("increment", 0.0) or 0.0)
+    clamped = min(maximum, max(minimum, float(raw)))
+    if increment > 0:
+        clamped = minimum + round((clamped - minimum) / increment) * increment
+        clamped = min(maximum, max(minimum, clamped))
+    if kind == 2:
+        return int(round(clamped))
+    return round(float(clamped), 6)
+
+
+def choose_alternate_value(spec: dict, base: int | float | None) -> int | float | None:
+    kind = int(spec.get("kind", 1))
+    if kind not in (1, 2):
+        return None
+    minimum = float(spec.get("min", 0.0))
+    maximum = float(spec.get("max", 0.0))
+    if maximum <= minimum:
+        return None
+    increment = float(spec.get("increment", 0.0) or 0.0)
+    if increment <= 0:
+        increment = 0.01 if kind == 1 else 1.0
+    current = align_numeric_value(spec, spec.get("default", minimum) if base is None else base)
+    delta = max(increment, (maximum - minimum) * 0.05)
+    candidate = float(current) - delta
+    if candidate < minimum + increment * 0.5:
+        candidate = float(current) + delta
+    alternate = align_numeric_value(spec, candidate)
+    if alternate == current:
+        candidate = float(current) + (delta if candidate < current else -delta)
+        alternate = align_numeric_value(spec, candidate)
+    if alternate == current:
+        return None
+    return alternate
+
+
+class SettingsApplyDriver:
+    """Isu berkala apply live-safe lewat API HMI untuk soak F6/R2."""
+
+    def __init__(
+        self,
+        hmi_url: str,
+        fields: list[str],
+        interval_s: float,
+        http_timeout_s: float = 2.0,
+    ) -> None:
+        self.hmi_url = hmi_url.rstrip("/")
+        self.fields = [field.strip() for field in fields if field.strip()]
+        self.interval_s = max(0.0, float(interval_s))
+        self.http_timeout_s = float(http_timeout_s)
+        self.catalog_loaded = False
+        self.mode: str | None = None
+        self.generation: int | None = None
+        self.catalog_errors = 0
+        self.selected: list[tuple[str, dict, int | float, int | float]] = []
+        self.attempts = 0
+        self.applied = 0
+        self.rejected = 0
+        self.failed = 0
+        self.timeouts = 0
+        self.http_statuses: Counter[str] = Counter()
+        self.latencies_ms: list[float] = []
+        self.errors: list[dict] = []
+        self.last_error: str | None = None
+        self.last_changes: list[dict] = []
+        self._parity = 0
+
+    def _record_error(self, kind: str, status: int | None, message: object) -> None:
+        self.last_error = f"{kind} HTTP {status}: {message}"
+        if len(self.errors) < 10:
+            self.errors.append({"kind": kind, "status": status, "error": str(message)})
+
+    def _load_catalog(self) -> bool:
+        status, data = http_get_json(
+            f"{self.hmi_url}/api/settings", timeout=self.http_timeout_s
+        )
+        if status != 200 or not data.get("ok"):
+            self.catalog_errors += 1
+            self._record_error("catalog", status, data.get("error", "settings unavailable"))
+            return False
+        schema = data.get("schema", {})
+        values = data.get("values", {})
+        self.mode = data.get("mode")
+        try:
+            self.generation = int(data.get("generation"))
+        except (TypeError, ValueError):
+            self.generation = None
+        selected: list[tuple[str, dict, int | float, int | float]] = []
+        if isinstance(schema, dict):
+            for key in self.fields:
+                spec = schema.get(key)
+                if not isinstance(spec, dict):
+                    continue
+                if spec.get("risk") != "live_safe":
+                    continue
+                if int(spec.get("kind", 0)) not in (1, 2):
+                    continue
+                if float(spec.get("max", 0.0)) <= float(spec.get("min", 0.0)):
+                    continue
+                base_raw = None
+                if isinstance(values, dict):
+                    bucket = values.get(key)
+                    if isinstance(bucket, dict):
+                        base_raw = bucket.get("none")
+                if base_raw is None:
+                    base_raw = spec.get("default")
+                base = align_numeric_value(spec, float(base_raw))
+                alternate = choose_alternate_value(spec, base)
+                if alternate is None:
+                    continue
+                selected.append((key, spec, base, alternate))
+        if not selected:
+            self.catalog_errors += 1
+            self._record_error("catalog", status, "tidak ada field live-safe numerik yang bisa di-apply")
+            return False
+        self.selected = selected
+        self.catalog_loaded = True
+        return True
+
+    def next_changes(self) -> list[dict]:
+        changes: list[dict] = []
+        for key, _spec, base, alternate in self.selected:
+            value = base if self._parity == 0 else alternate
+            changes.append({"key": key, "selector": "none", "value": value})
+        return changes
+
+    def tick(self) -> dict:
+        if not self.catalog_loaded and not self._load_catalog():
+            return {"result": "catalog_error"}
+        changes = self.next_changes()
+        self.last_changes = changes
+        self.attempts += 1
+        started = time.monotonic()
+        status, data = http_post_json(
+            f"{self.hmi_url}/api/settings/apply",
+            {"changes": changes},
+            timeout=self.http_timeout_s,
+        )
+        self.latencies_ms.append((time.monotonic() - started) * 1000.0)
+        status_key = "error" if status is None else str(status)
+        self.http_statuses[status_key] += 1
+        if status == 200 and data.get("ok") is True:
+            self.applied += 1
+            self.last_error = None
+            self._parity ^= 1
+            return {"result": "applied", "status": status}
+        message = data.get("error", data.get("state", "apply failed"))
+        if status == 422:
+            self.rejected += 1
+            self._record_error("rejected", status, message)
+            return {"result": "rejected", "status": status}
+        if status == 504:
+            self.timeouts += 1
+            self._record_error("timeout", status, message)
+            return {"result": "timeout", "status": status}
+        self.failed += 1
+        self._record_error("failed", status, message)
+        return {"result": "failed", "status": status}
+
+    def summary(self) -> dict:
+        ordered = sorted(self.latencies_ms)
+        latency = {
+            "count": len(ordered),
+            "min_ms": round(ordered[0], 3) if ordered else None,
+            "p50_ms": round(ordered[len(ordered) // 2], 3) if ordered else None,
+            "max_ms": round(ordered[-1], 3) if ordered else None,
+        }
+        return {
+            "enabled": True,
+            "interval_s": self.interval_s,
+            "fields": list(self.fields),
+            "mode": self.mode,
+            "generation": self.generation,
+            "catalog_errors": self.catalog_errors,
+            "attempts": self.attempts,
+            "applied": self.applied,
+            "rejected": self.rejected,
+            "failed": self.failed,
+            "timeouts": self.timeouts,
+            "http_status_counts": dict(self.http_statuses),
+            "latency_ms": latency,
+            "last_error": self.last_error,
+            "errors": list(self.errors),
+            "changes_tested": [
+                {"key": key, "base": base, "alternate": alternate}
+                for key, _spec, base, alternate in self.selected
+            ],
+        }
+
+
 def find_pids(match: str) -> list[int]:
     pids: list[int] = []
     proc = Path("/proc")
@@ -394,6 +617,7 @@ def evaluate_gate(
     log_sequence: dict,
     memory: dict,
     scenarios: list[dict],
+    settings_apply: dict | None = None,
 ) -> dict:
     duration_ok = actual_duration_s >= MIN_PRODUCTION_DURATION_S
     p99_9 = latency.get("p99_9_ms")
@@ -411,6 +635,28 @@ def evaluate_gate(
     scenarios_ok = bool(scenarios) and all(
         item.get("status") in PASS_SCENARIO_STATUSES for item in scenarios
     )
+    apply_ok: bool | None = None
+    apply_criterion: dict | None = None
+    if settings_apply is not None and settings_apply.get("enabled"):
+        apply_ok = (
+            int(settings_apply.get("applied", 0)) > 0
+            and int(settings_apply.get("rejected", 0)) == 0
+            and int(settings_apply.get("failed", 0)) == 0
+            and int(settings_apply.get("timeouts", 0)) == 0
+            and int(settings_apply.get("catalog_errors", 0)) == 0
+        )
+        apply_criterion = {
+            "target": "applied > 0; rejected/failed/timeouts/catalog_errors == 0",
+            "actual": {
+                "attempts": settings_apply.get("attempts"),
+                "applied": settings_apply.get("applied"),
+                "rejected": settings_apply.get("rejected"),
+                "failed": settings_apply.get("failed"),
+                "timeouts": settings_apply.get("timeouts"),
+                "catalog_errors": settings_apply.get("catalog_errors"),
+            },
+            "pass": apply_ok,
+        }
     gate = {
         "duration_24h": {
             "target": f">= {MIN_PRODUCTION_DURATION_S:.0f} s",
@@ -463,6 +709,8 @@ def evaluate_gate(
             "pass": bool(log_sequence.get("contiguous")),
         },
     }
+    if apply_criterion is not None:
+        gate["settings_apply_ok"] = apply_criterion
     all_pass = bool(
         duration_ok
         and missed_zero
@@ -471,6 +719,7 @@ def evaluate_gate(
         and max_ok
         and memory_stable
         and scenarios_ok
+        and (apply_ok is not False)
     )
     return {"all_pass": all_pass, "criteria": gate}
 
@@ -492,6 +741,29 @@ def write_markdown_report(report: dict, path: str | Path) -> None:
     lines.append(f"- HMI URL: `{report['config']['hmi_url']}`")
     lines.append(f"- Log: `{report['config']['log_file']}`")
     lines.append(f"- Fault dipilih: `{', '.join(report['config']['faults']) or 'none'}`")
+    lines.append(f"- Apply berkala: interval `{report['config'].get('apply_interval_s', 0)}` s; fields `{', '.join(report['config'].get('apply_fields', []))}`")
+    settings_apply = report.get("soak", {}).get("settings_apply")
+    if settings_apply:
+        lines.append("")
+        lines.append("## Settings apply berkala")
+        lines.append("")
+        latency_apply = settings_apply.get("latency_ms", {})
+        lines.append(
+            f"- Percobaan: {settings_apply.get('attempts')} | applied: {settings_apply.get('applied')} | "
+            f"rejected: {settings_apply.get('rejected')} | failed: {settings_apply.get('failed')} | "
+            f"timeouts: {settings_apply.get('timeouts')} | catalog_errors: {settings_apply.get('catalog_errors')}"
+        )
+        lines.append(
+            f"- Request apply latency (ms): min {latency_apply.get('min_ms')} | "
+            f"p50 {latency_apply.get('p50_ms')} | max {latency_apply.get('max_ms')}"
+        )
+        lines.append(f"- Status HTTP: `{json.dumps(settings_apply.get('http_status_counts', {}), ensure_ascii=False)}`")
+        lines.append(f"- Mode/generation: `{settings_apply.get('mode')}` / `{settings_apply.get('generation')}`")
+        if settings_apply.get("last_error"):
+            lines.append(f"- Error terakhir: `{settings_apply.get('last_error')}`")
+        changes = settings_apply.get("changes_tested", [])
+        if changes:
+            lines.append(f"- Field diuji: `{json.dumps(changes, ensure_ascii=False)}`")
     lines.append("")
     lines.append("## Ringkasan gate")
     lines.append("")
@@ -625,6 +897,17 @@ class SoakRunner:
             samples_path = Path(args.samples_jsonl)
             samples_path.parent.mkdir(parents=True, exist_ok=True)
             self.samples_handle = samples_path.open("a", encoding="utf-8")
+        self.apply_fields = [part.strip() for part in args.apply_fields.split(",") if part.strip()]
+        self.apply_driver = (
+            SettingsApplyDriver(
+                self.hmi_url,
+                self.apply_fields,
+                float(args.apply_interval_s),
+                http_timeout_s=float(args.http_timeout_s),
+            )
+            if float(args.apply_interval_s) > 0
+            else None
+        )
         self._command_counter = 0
 
     def close(self) -> None:
@@ -1202,7 +1485,13 @@ class SoakRunner:
         }
         return dispatch[name]()
 
-    def build_report(self, started: datetime, start_mono: float, fault_scenarios: list[dict]) -> dict:
+    def build_report(
+        self,
+        started: datetime,
+        start_mono: float,
+        fault_scenarios: list[dict],
+        settings_apply_summary: dict | None = None,
+    ) -> dict:
         finished = datetime.now(timezone.utc)
         actual_duration = time.monotonic() - start_mono
         # Baca sisa log sebelum membuat laporan.
@@ -1214,7 +1503,13 @@ class SoakRunner:
         counters = self._window_counters()
         memory = memory_summary(self.rss_samples, actual_duration)
         gate = evaluate_gate(
-            actual_duration, latency, counters, sequence, memory, fault_scenarios
+            actual_duration,
+            latency,
+            counters,
+            sequence,
+            memory,
+            fault_scenarios,
+            settings_apply=settings_apply_summary,
         )
         return {
             "schema": REPORT_SCHEMA,
@@ -1235,6 +1530,9 @@ class SoakRunner:
                 "rt_process_match": self.args.rt_process_match,
                 "disk_fill_mb": self.args.disk_fill_mb,
                 "cpu_stress_cores": self.cpu_stress_cores,
+                "apply_interval_s": self.args.apply_interval_s,
+                "apply_start_s": self.args.apply_start_s,
+                "apply_fields": self.apply_fields,
             },
             "soak": {
                 "latency_ms": latency,
@@ -1245,6 +1543,7 @@ class SoakRunner:
                 "baseline_counters": dict(self.baseline_counters),
                 "absolute_final_counters": absolute_counters,
                 "memory": memory,
+                "settings_apply": settings_apply_summary,
                 "status_samples": {
                     "count": self.status_sample_count,
                     "health_ok": self.health_ok,
@@ -1269,6 +1568,7 @@ class SoakRunner:
         end_mono = start_mono + max(0.1, float(self.args.duration_s))
         scheduled_index = 0
         next_fault_at = start_mono + max(0.0, float(self.args.fault_start_s))
+        next_apply_at = start_mono + max(0.0, float(self.args.apply_start_s))
         scenarios: list[dict] = []
         stop_requested = False
 
@@ -1290,6 +1590,11 @@ class SoakRunner:
                     scheduled_index += 1
                     next_fault_at = time.monotonic() + max(0.0, float(self.args.fault_gap_s))
                     continue
+                if self.apply_driver is not None and now >= next_apply_at:
+                    self.apply_driver.tick()
+                    next_apply_at = time.monotonic() + max(
+                        0.05, float(self.args.apply_interval_s)
+                    )
                 self._sample_once()
                 sleep_candidates = [
                     max(0.05, float(self.args.sample_interval_s)),
@@ -1297,6 +1602,8 @@ class SoakRunner:
                 ]
                 if scheduled_index < len(self.faults):
                     sleep_candidates.append(max(0.0, next_fault_at - time.monotonic()))
+                if self.apply_driver is not None:
+                    sleep_candidates.append(max(0.0, next_apply_at - time.monotonic()))
                 sleep_s = min(sleep_candidates)
                 if sleep_s > 0:
                     time.sleep(sleep_s)
@@ -1310,7 +1617,12 @@ class SoakRunner:
                     }
                 )
             self._sample_once()
-            report = self.build_report(started, start_mono, scenarios)
+            settings_apply_summary = (
+                self.apply_driver.summary() if self.apply_driver is not None else None
+            )
+            report = self.build_report(
+                started, start_mono, scenarios, settings_apply_summary
+            )
         finally:
             signal.signal(signal.SIGTERM, old_term)
             signal.signal(signal.SIGINT, old_int)
@@ -1364,6 +1676,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--rt-process-match", default="pallet_tilt.rt_app")
     parser.add_argument("--disk-fill-mb", type=float, default=16.0)
     parser.add_argument("--cpu-stress-cores", default="0,1")
+    parser.add_argument("--apply-interval-s", type=float, default=0.0)
+    parser.add_argument("--apply-start-s", type=float, default=5.0)
+    parser.add_argument("--apply-fields", default="exposure_us,gain_raw")
     return parser
 
 

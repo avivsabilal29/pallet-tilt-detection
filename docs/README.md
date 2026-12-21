@@ -4,8 +4,8 @@ This directory is the reference set for the pallet tilt detection project. The
 root [README](../README.md) is the entry point; each subdirectory has its own
 README that defines the scope of the files in that directory.
 
-The documentation was reviewed against the repository at commit `f643e33`
-(2026-12-21). Measured validation results are dated in
+The documentation was reviewed against the repository at commit `8e4c664`
+(2026-12-21), including the dashboard and camera settings additions. Measured validation results are dated in
 [flows/development.md](flows/development.md); they describe the deployment host
 and the image that produced them, not a claim that applies unchanged to every
 machine.
@@ -53,6 +53,7 @@ machine.
 | Change | Update at least |
 |---|---|
 | Process, thread, shared memory contract, or fail-safe behavior | `architecture/README.md`, `flows/runtime.md`, root summary if the public behavior changed |
+| Camera settings mailbox, tuning mode, or profile precedence | `architecture/README.md`, `flows/runtime.md`, `guides/usage.md` |
 | Build, run, environment variable, volume, or endpoint | `guides/usage.md`, root quick start, `architecture/README.md` if topology changed |
 | Phase order, gate result, or RT implementation choice | `flows/development.md`, root status summary |
 | Dependency, runtime version, or image stage | `tech-stack/README.md`, `guides/usage.md` if a command changed |

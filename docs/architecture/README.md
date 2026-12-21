@@ -18,10 +18,16 @@ flowchart LR
     CFG --> HMI["HMI process<br/>FastAPI and uvicorn"]
     RT -->|"FrameResult v1 and health"| SHM["shared memory<br/>/dev/shm/pallet_tilt_result"]
     RT -->|"preview JPEG"| PREV["shared memory<br/>/dev/shm/pallet_tilt_preview"]
+    HMI -->|"settings request"| SETSHM["shared memory<br/>/dev/shm/pallet_tilt_settings"]
+    SETSHM -->|"ack and snapshot"| HMI
+    RT -->|"settings ack and snapshot"| SETSHM
+    SETSHM --> RT
+    HMI -->|"profile read and pointer"| PROF["data/camera/<br/>profiles, active.json, audit"]
+    RT -->|"profile on open and reconnect"| PROF
     RT -->|"async log and snapshots"| DATA["bind-mounted data/<br/>JSONL and PNG"]
     SHM --> HMI
     PREV --> HMI
-    HMI --> BROWSER["browser<br/>/ws, /mjpeg, /status, /health"]
+    HMI --> BROWSER["browser<br/>Dashboard, Logs, Settings, About"]
     START["docker/start.sh supervisor"] -. "spawns on CPU 0-1" .-> HMI
     START -. "spawns and restarts" .-> RT
 ```
@@ -52,7 +58,7 @@ The C++ `rt-core` process contains the following threads and components:
 | Watchdog thread | `native/src/watchdog.cpp` and `watchdog_loop` | Checks stale camera frames (default 2000 ms), publishes health fields, and touches the preview heartbeat every 100 ms | CPU 0, `SCHED_OTHER` |
 | Optional fault-control thread | `native/src/rt_core.cpp` `fault_control_loop` | Polls `RT_FAULT_CONTROL_FILE` for `camera_loss`, `camera_timeout`, and `writer_stall` requests used by the soak tests | CPU 0, `SCHED_OTHER` |
 | Log writer | `native/src/log_writer.cpp` | Separate `LogWriter` thread: converts the frame for overlay, encodes the 960x600 JPEG preview, writes full-resolution snapshots for NG and FAILSAFE, encodes requested full-resolution captures, writes capture acknowledgements, and appends JSONL records | `SCHED_OTHER`; inherits the RT process affinity unless explicitly pinned. It is not a real-time thread |
-| HMI | `src/pallet_tilt/hmi.py` | FastAPI app served by `uvicorn --workers 1`: reads shared memory, serves `/`, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health`, and a browser UI with a WebSocket pull loop and a capture button | `${HMI_CPU}` (default CPU 0-1), `nice 10` |
+| HMI | `src/pallet_tilt/hmi.py`, `src/pallet_tilt/web/` | FastAPI app served by `uvicorn --workers 1`: reads shared memory, serves `/`, `/assets/<path>`, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health`, `/api/settings`, `/api/settings/apply`, `/api/settings/mode`, `/api/profiles`, `/api/profiles/save`, `/api/profiles/load`, `/api/profiles/revert`, and `/api/events`; the browser UI has Dashboard, Logs, Settings, and About pages | `${HMI_CPU}` (default CPU 0-1), `nice 10` |
 
 The Python reference in `src/pallet_tilt/rt_app.py` follows the same split:
 capture thread, geometry thread, watchdog thread, async writer, and optional
@@ -152,6 +158,58 @@ writes the matching acknowledgement. The defaults are
 `/dev/shm/pallet_tilt_result`, `/dev/shm/pallet_tilt_preview`, and
 `/dev/shm/pallet_tilt_capture`, overridable with `PALLET_SHM_RESULT`,
 `PALLET_SHM_PREVIEW`, and `PALLET_SHM_CAPTURE`.
+
+## Camera settings contract and profile precedence
+
+Settings changes use a separate bounded shared-memory mailbox,
+`/dev/shm/pallet_tilt_settings` (16384 bytes, overridable with
+`PALLET_SHM_SETTINGS`). It has a 128-byte header, a 16-entry request area
+(32-byte entries), a single acknowledgement slot, and a seqlock-protected
+snapshot with up to 128 entries and a 256-byte metadata block. The contract
+freezes 43 field ids, selector ids, modes (`live`, `tuning`), states (`pending`,
+`applied`, `rejected`, `failed`), and error codes in
+`native/include/camera_settings_v1.hpp` and `src/pallet_tilt/settings.py`.
+
+- **Single owner.** Only `rt-core` writes camera nodes. The HMI never imports
+  `pypylon` and never opens the camera; it validates a request, writes it to the
+  mailbox, and waits for a matching `request_id`, `generation`, and ack within
+  2500 ms. A generation change means the RT process restarted and the request is
+  rejected with HTTP 503; a timeout is HTTP 504.
+- **Frame-boundary apply.** `rt-core` consumes at most one request at a frame
+  boundary in the capture thread. A batch contains at most 16 entries in the
+  protocol, while live/tuning apply is limited to **4 entries**; F0 measured that
+  4 entries fit the frame budget and 8 entries exceeded 20 ms. The apply path
+  saves old values and selector positions, writes selector before value,
+  reads back each node, restores values and selectors on mismatch, and reports
+  incomplete rollback explicitly. `GammaSelector`, `GammaValue`, pixel format,
+  ROI, frame rate, trigger, and other structural fields are read-only.
+- **Allowed changes.** Fields classified `live_safe` may be changed in `live`
+  mode with debounce (default UI 220 ms). `tuning_only` auto functions require
+  the HMI `tuning` mode and show a banner; profile saving is disabled there.
+  RT restart resets the HMI mode to `live`. After a successful apply, the RT
+  snapshot is rebuilt and `ResultingFramePeriodAbs` /
+  `ResultingFrameRateAbs` are refreshed two frames later.
+- **Profile source of truth.** Profiles live under `data/camera/` from
+  `data.profile_dir: camera` in `configs/default.yaml`: one YAML file per
+  profile revision, `active.json` with the active pointer and `last_good`, and
+  `audit.jsonl`. Writes use a writer lock, temporary file, fsync, atomic rename,
+  and schema/serial/model validation. `configs/` remains read-only inside the
+  container. On camera open and reconnect, `rt-core` selects the active profile,
+  falls back to `last_good`, then to the base YAML before `StartGrabbing`; the
+  fallback source is logged.
+- **HMI API.** `GET /api/settings` returns schema, actual values, mode,
+  generation, snapshot sequence, device identity, and active pointer.
+  `POST /api/settings/apply` returns 200 on a read-back match, 409 when another
+  settings operation is in flight, 422 on validation or RT rejection, 503 when
+  the snapshot/camera/RT is unavailable or restarted, and 504 on timeout.
+  `POST /api/settings/mode` switches between `live` and `tuning`.
+  `GET /api/profiles`, `POST /api/profiles/save`, `POST /api/profiles/load`, and
+  `POST /api/profiles/revert` expose profile management; load applies the
+  profile in 4-entry chunks before moving the active pointer and rolls back the
+  previous profile on failure. `GET /api/events` tails bounded bytes and lines
+  from the JSONL log. `GET /assets/<path>` serves local CSS/JS with traversal
+  rejection. All settings and profile mutations share a single-flight lock and
+  the existing capture lock remains separate.
 
 ## Real-time path rules
 

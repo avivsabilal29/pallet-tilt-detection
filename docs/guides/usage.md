@@ -133,18 +133,28 @@ gates because dev mode changes scheduling and reload behavior.
 
 ## HMI endpoints
 
-Open `http://<host>:${APP_PORT}/` in a browser. The page has no external
-frontend build and needs no X11 server.
+Open `http://<host>:${APP_PORT}/` in a browser. The HMI is a dark local web
+application with Dashboard, Logs, Settings, and About pages; assets are served
+locally and no frontend build, CDN, or X11 server is required.
 
 | Endpoint | Use |
 |---|---|
-| `/` | Built-in HTML dashboard with a video element and status JSON |
+| `/` | Local HTML shell for Dashboard, Logs, Settings, and About, loading `/assets/app.css` and `/assets/app.js` |
+| `/assets/<path>` | Local CSS or JavaScript asset; traversal or non-asset extensions return 404 |
 | `/ws` | WebSocket pull stream. The client requests frames; the server returns a 16-byte big-endian `seq` and `ts_ns` prefix plus JPEG bytes |
 | `/mjpeg` | MJPEG fallback stream from the latest preview frame |
-| `/status` | Current verdict, `tilt_deg`, `offset_px`, `fps`, `latency_ms`, `state`, counters, and `seq` |
+| `/status` | Current verdict, `tilt_deg`, `offset_px`, `fps`, `latency_ms`, `state`, counters, `seq`, and thresholds |
 | `/health` | HTTP 200 when the RT heartbeat is alive and the frame is fresh; HTTP 503 otherwise |
 | `/capture` | `POST` request for one full-resolution still image; returns the saved filename and `/captures/<filename>` URL |
 | `/captures/<filename>` | Serves a saved capture PNG as an attachment for download |
+| `/api/settings` | Schema, actual snapshot values, mode, generation, snapshot sequence, device identity, and active profile pointer; 503 when RT is unavailable |
+| `/api/settings/apply` | Validated live/tuning apply through the settings mailbox; 200 on read-back match, 409 busy, 422 validation/rejection, 503 RT unavailable/restart, 504 timeout |
+| `/api/settings/mode` | Switch between `live` and `tuning`; profile saving is disabled in `tuning` |
+| `/api/profiles` | Saved profile revisions and active pointer |
+| `/api/profiles/save` | Save current live read-back values as a profile revision |
+| `/api/profiles/load` | Apply a selected revision in 4-entry chunks and move the active pointer after success |
+| `/api/profiles/revert` | Restore the `last_good` pointer |
+| `/api/events` | Bounded tail of the JSONL log (`limit` up to 500, `max_bytes` up to 1 MiB) |
 
 The dashboard has a **Capture photo** button. A click sends `POST /capture`;
 the HMI writes a request ID to `/dev/shm/pallet_tilt_capture`, the RT geometry
@@ -169,6 +179,44 @@ curl -fsS -OJ "http://192.168.1.8:8080/captures/<filename>.png"
 `FAILSAFE` verdict and `DEGRADED` state mean a deadline overrun or stale camera
 condition was active; see [../architecture/README.md](../architecture/README.md)
 for the failure rules.
+
+### Dashboard and camera Settings
+
+The browser HMI has four sidebar pages:
+
+- **Dashboard** — live camera preview from `/ws`, verdict card, tilt and offset
+  values in pixels, thresholds from `/status`, trend chart, recent events from
+  `/api/events`, system status, and the **Capture photo** button in the feed
+  panel header.
+- **Logs** — table of detection records from the bounded event tail.
+- **Settings** — sticky live preview on the left and dynamic camera controls on
+  the right, rendered from the schema and actual values returned by
+  `GET /api/settings`. Default and Advanced tabs separate common image/color
+  controls from auto functions, gamma, color matrices, and diagnostic fields.
+  Read-only structural fields and tuning-only fields show their state; tuning
+  fields are disabled in `live` mode.
+- **About** — project and technology summary.
+
+Live-safe default numeric controls debounce in the browser (220 ms), send up to
+4 changes per batch to `POST /api/settings/apply`, and show `Applying` until the
+RT ack arrives and a preview frame with a newer sequence number is observed.
+Advanced or tuning changes require the explicit **Apply perubahan** button.
+Validation or timeout errors show the message and a **Resync** button; **Revert
+form** reloads the server read-back. When the RT snapshot is unavailable the
+controls are read-only and endpoints return 503.
+
+**Mode: Live** is the production mode. **Mode: Tuning** is a separate session
+mode with a banner; auto functions become editable, while saving profiles is
+disabled. Restarting `rt-core` or changing the snapshot generation resets the
+HMI to `live`.
+
+The profile card saves current live read-back values under a profile id
+(default `production`), loads a selected revision, and restores `last_good`.
+Profiles are stored under `data/camera/` with `profiles/<id>/<revision>.yaml`,
+`active.json`, and `audit.jsonl`; active profiles take precedence over
+`last_good` and the base YAML on camera open and reconnect. `configs/` remains
+read-only inside the container. The lens focus, aperture, iris, and zoom are
+manual and are not camera nodes in this contract.
 
 ## Probe the camera without starting the service
 
@@ -203,7 +251,7 @@ Configuration groups in `configs/default.yaml`:
 | `pipeline` | `roi_top: [0,0,1920,1200]`, `roi_side: [0,0,1920,1200]`, `max_tilt_deg: 1.0`, `max_offset_px: 20.0` |
 | `rt` | `ring_depth: 2`, `deadline_ms: 40`, `cpu_capture: 2`, `cpu_geometry: 3`, `writer_queue_depth: 8`, `frame_timeout_ms: 2000` |
 | `hmi` | `port: 8080`, `pull_interval_ms: 66`, `preview_size: [960, 600]`, `jpeg_quality: 80` |
-| `data` | `dir: /app/data`, `log_file: logs/detections.jsonl`, `snapshot_dir: snapshots`, `capture_dir: captures` |
+| `data` | `dir: /app/data`, `log_file: logs/detections.jsonl`, `snapshot_dir: snapshots`, `capture_dir: captures`, `profile_dir: camera` |
 
 Quote enum values such as `"On"` and `"Off"` in YAML; PyYAML 1.1 reads
 unquoted `On`/`Off` as booleans and can fail trigger validation. The thresholds
@@ -327,7 +375,9 @@ container and default host locations:
 | Preview JPEG shared memory | `/dev/shm/pallet_tilt_preview` (1 MiB payload slot) |
 | Result and health shared memory | `/dev/shm/pallet_tilt_result` (176 bytes) |
 | Capture request/ack shared memory | `/dev/shm/pallet_tilt_capture` (288 bytes) |
-| Configuration | `/app/configs/default.yaml` |
+| Settings request/ack/snapshot shared memory | `/dev/shm/pallet_tilt_settings` (16384 bytes) |
+| Camera profiles, active pointer, audit | `/app/data/camera/profiles/`, `/app/data/camera/active.json`, `/app/data/camera/audit.jsonl` |
+| Configuration | `/app/configs/default.yaml` (read-only in the container) |
 
 The C++ JSONL record includes timestamp, version, seq, capture/decision
 timestamps, tilt, offsets, verdict, reason, reason text, latency, state,
@@ -402,6 +452,41 @@ and make sure the file exists before starting fault scenarios. Use
 generated JSON and Markdown reports rather than treating console output as the
 gate result.
 
+For the dashboard/settings gate, enable periodic live-safe settings apply during
+the soak. The runner fetches `GET /api/settings` once, alternates the selected
+live-safe numeric fields within their schema min/max and increment, and posts
+`POST /api/settings/apply` on the interval. The report includes a
+**Settings apply berkala** section and a `settings_apply_ok` gate criterion
+(applied > 0, zero rejected/failed/timeouts/catalog errors). Example 30-minute
+gate command:
+
+```bash
+docker exec pallet-tilt sh -c 'python -u scripts/soak_test.py \
+  --config /app/configs/default.yaml \
+  --data-dir /app/data \
+  --log-file /app/data/logs/detections.jsonl \
+  --report-dir /app/data/f6-reports \
+  --samples-jsonl /app/data/f6-reports/samples.jsonl \
+  --hmi-url http://127.0.0.1:8080 \
+  --duration-s 1800 \
+  --sample-interval-s 5 \
+  --faults ml_dead \
+  --rt-process-match rt-core \
+  --apply-interval-s 2 \
+  --apply-start-s 5 \
+  --apply-fields exposure_us,gain_raw'
+```
+
+The 24-hour duration criterion remains open until a full production soak is
+run; a 30-minute run checks latency, counters, memory, and apply behavior in the
+measured window while recording `duration_24h` as false. The 2026-12-21
+30-minute NUC run did **not** pass the targeted latency/writer criteria:
+p99.9 27.011 ms, max 30.264 ms, 74 `writer_dropped`, and 74 sequence gaps.
+Apply was 880/880 successful and memory grew 7.875 MB, but live exposure/gain
+changes on the empty scene created 1,832 NG snapshot records and roughly 2,355
+new snapshot PNGs (~9 GB), saturating the writer. Treat it as a diagnostic run
+and keep F6 open until a clean soak passes.
+
 ## Portable move to a clean PC
 
 On a machine that already has the built runtime image:
@@ -414,7 +499,11 @@ scripts/export_image.sh
 The default export is `pallet-tilt-1.0.0.tar.gz` from `pallet-tilt:1.0.0`.
 The S6 measurement on the clean NUC was **379 MB** with SHA-256
 `3ff4fb33f2a7ddf4bf8cfea1e2a5c73482e83ca4ed01ebc4f26de57512f3b261`.
-A rebuilt image will have a different hash; verify the archive before moving:
+After the F4/F5 dashboard and settings work, the rebuilt image exported on
+2026-12-21 measured **380 MB** with SHA-256
+`b51175449f0453bb12d3acd08b60538f73dfb2bc3030119bed0293af4e71fe3b`; the NUC
+container was recreated from that loaded image. A rebuilt image will have a
+different hash; verify the archive before moving:
 
 ```bash
 gzip -t pallet-tilt-1.0.0.tar.gz

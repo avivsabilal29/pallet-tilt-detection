@@ -48,12 +48,21 @@ fixed camera position.
 
 ### Collecting samples from the dashboard
 
-The dashboard **Capture photo** button saves a clean 1920x1200 PNG to
-`data/captures/`. Each file is named `capture_<UTC timestamp>.png`, for example
-`capture_20261221_052102_364Z.png`, with millisecond resolution. The image has
-no overlay, so it can be used directly for S5 measurements or S8 annotation and
-training. One click captures one frame; the button is disabled while the
-request is in flight.
+The dashboard **Capture photo** button in the feed panel header saves a clean
+1920x1200 PNG to `data/captures/`. Each file is named
+`capture_<UTC timestamp>.png`, for example `capture_20261221_052102_364Z.png`,
+with millisecond resolution. The image has no overlay, so it can be used directly
+for S5 measurements or S8 annotation and training. One click captures one frame;
+the button is disabled while the request is in flight.
+
+Before collecting a dataset, save the production camera profile in **Settings**
+under a stable profile id and wait for the live apply ack. The profile records
+the read-back exposure, gain, white balance, and color values under
+`data/camera/`; the JSONL log also records the exposure and gain used for each
+frame. Keep the same active profile for the whole capture session, keep the HMI
+in `live` mode, and do not enter `tuning` mode or change the lens while
+collecting. The audit trail in `data/camera/audit.jsonl` exists to map a session
+to the profile revision and values that produced it.
 
 Keep a separate log that maps each capture timestamp to the reference
 measurement and the operator-assigned OK/NG label. Move or prune captures
@@ -90,7 +99,7 @@ From the project plan, the provisional targets are:
 
 The planned tooling names in the project plan are `tools/calibrate.py` for
 camera/homography calibration and `tools/validate_geometry.py` for batch
-validation. Those files are not present in the repository at commit `f643e33`;
+validation. Those files are not present in the repository at commit `8e4c664`;
 treat them as future S5 deliverables. Store calibration data under
 `data/calibration/`; do not commit private pallet images or calibration data to
 the repository.

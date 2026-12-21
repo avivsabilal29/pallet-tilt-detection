@@ -16,11 +16,19 @@ under `docs/` has its own README explaining the files in that folder.
   preprocess, Hough-line tilt detection, contour object detection, offset and
   verdict calculation, watchdog, shared-memory publication, and asynchronous
   logging.
-- **Python reference and HMI**: FastAPI/uvicorn web process serving the
-  dashboard, WebSocket preview pull, MJPEG fallback, a Capture photo button
-  with `/capture` and `/captures/<filename>`, `/status`, and `/health`;
-  Python geometry and `rt_app` remain the behavioral reference and fallback
-  runtime.
+- **Python reference and HMI**: FastAPI/uvicorn web process serving a local
+  dark dashboard with Dashboard, Logs, Settings, and About pages, WebSocket
+  preview pull, MJPEG fallback, a Capture photo button with `/capture` and
+  `/captures/<filename>`, `/status`, `/health`, bounded `/api/events`,
+  settings/profile APIs, and local `/assets/<path>`; Python geometry and
+  `rt_app` remain the behavioral reference and fallback runtime.
+- **Camera settings and profiles**: live-safe camera controls are applied by
+  `rt-core` at a frame boundary through a bounded shared-memory mailbox with
+  read-back, selector restore, rollback, and snapshot; a separate Tuning mode
+  gates auto functions. Profiles are stored atomically in `data/camera/` with an
+  active pointer, `last_good` fallback, audit log, and automatic recovery on
+  camera open and reconnect. Structural fields and gamma selector/value remain
+  read-only.
 - **Shared-memory contract**: fixed `FrameResult v1` result layout, health
   header, preview JPEG slot, and capture request/ack slot with golden tests in
   Python and C++.
@@ -35,8 +43,9 @@ under `docs/` has its own README explaining the files in that folder.
   host network tuning, camera jitter gate, soak and fault-injection runner, and
   camera probes.
 - **Test suites**: Python tests for config, geometry, decision, shared-memory
-  contract, HMI, RT behavior, and soak reporting; native GoogleTest for geometry,
-  decision, and contract; sanitizer build gate in the image.
+  contract, camera settings, profile store, HMI settings API, HMI UI contract,
+  RT behavior, and soak reporting; native GoogleTest for geometry, decision,
+  contract, and settings apply/rollback; sanitizer build gate in the image.
 - **Optional training path (planned)**: S5 calibration on real pallet data and
   S8 YOLO OBB advisory inference. The repository currently ships the classical
   pipeline only.
@@ -50,13 +59,22 @@ Status is from 2026-12-21.
 - **Completed and validated:** S0 Docker skeleton and probe, S1 camera NIC
   bootstrap, R0 camera link gate on the NUC, S2 Python reference pipeline, S3
   HMI and shared-memory contract, R1 Python RT hardening, R3 C++ `rt-core`
-  600-frame latency gate, S6 portable image move to the clean NUC, and
-  HMI full-resolution photo capture with timestamped PNG output under
-  `data/captures/`.
-- **Partial:** R2 soak and fault injection scripts exist; `disk_fill` passed in
-  a 12 MB tmpfs. A C++ 24-hour soak ran for 7.88 hours and was paused for NUC
-  relocation after 706,329 frames, with 0 missed frames and 0 deadline misses in
-  the partial run. The full 24-hour gate is still open.
+  600-frame latency gate, S6 portable image move to the clean NUC, HMI
+  full-resolution photo capture with timestamped PNG output under
+  `data/captures/`, and the F0–F5 camera settings, profile, HMI API, and
+  dashboard/Settings implementation.
+- **Partial and open:** R2 soak and fault injection scripts exist; `disk_fill`
+  passed in a 12 MB tmpfs. A C++ 24-hour soak ran for 7.88 hours and was paused
+  for NUC relocation after 706,329 frames, with 0 missed frames and 0 deadline
+  misses in the partial run. The full 24-hour gate is still open. F6 ran a
+  30-minute apply soak on the NUC and **did not pass** its targeted latency and
+  writer criteria: p99.9 27.011 ms, max 30.264 ms, 74 `writer_dropped`, and 74
+  log-sequence gaps; settings apply itself was 880/880 successful and memory
+  growth was 7.875 MB. The run produced 1,832 NG snapshot records and about
+  2,355 new snapshot PNGs (about 9 GB) because live exposure/gain changes on
+  the empty scene created transient NG detections; the writer queue drops and
+  latency spikes were tied to that snapshot pressure. F6 remains open until a
+  clean soak meets the plan gate.
 - **Not started or deferred:** S5 real-data calibration and final thresholds,
   S7 Modbus TCP trigger, S8 optional YOLO OBB advisory inference, and optional
   R4 RT kernel validation.
@@ -88,6 +106,37 @@ Then open `http://127.0.0.1:8080/`. On the reference NUC the camera NIC MAC is
 `88:ae:dd:02:d1:a8`; set the value for the actual host. The full install,
 configuration, host tuning, probe, offline move, and troubleshooting guide is
 [docs/guides/usage.md](docs/guides/usage.md).
+
+## Camera Settings and Profiles
+
+Open **Settings** in the sidebar. The page keeps a sticky live preview on the
+left and renders controls on the right from the schema returned by
+`GET /api/settings`:
+
+- **Default** groups image/lighting, color, acquisition read-only fields, and
+  camera status. Live-safe numeric controls debounce and apply automatically;
+  each apply waits for the RT acknowledgement and a newer preview frame.
+- **Advanced** exposes auto functions, color matrices, gamma, black level, and
+  other advanced fields. Changes require the explicit **Apply perubahan** action;
+  read-only and tuning-only fields show their state.
+- **Mode: Live** is the production mode. **Mode: Tuning** shows a banner, enables
+  tuning-only auto functions, and disables profile saving. Restarting `rt-core`
+  resets the mode to `live`.
+- **Simpan Profil** saves the current live read-back as a revision under
+  `data/camera/profiles/<id>/<revision>.yaml`; **Muat** applies a selected
+  revision and moves `active.json` only after success; **Pulihkan last_good**
+  restores the previous pointer. **Revert form** discards local form edits and
+  reloads the server read-back; **Resync** is shown after a timeout or
+  validation error.
+
+Profiles are the source of truth for camera settings and survive restart and
+camera reconnect with precedence `active -> last_good -> configs/default.yaml`.
+`configs/` stays read-only in the container. To reset a bad profile, use
+**Pulihkan last_good** or remove/restore files under `data/camera/` while the
+container is stopped, then restart. The Capture photo button remains in the
+Dashboard feed header and saves clean full-resolution PNGs to `data/captures/`.
+See [docs/architecture/README.md](docs/architecture/README.md) for the settings
+mailbox and API contract.
 
 ## Repository structure
 
@@ -127,9 +176,11 @@ configuration, host tuning, probe, offline move, and troubleshooting guide is
 │   ├── run.sh                   # start stack and wait for health
 │   ├── host_net_tuning.sh       # camera NIC and host tuning
 │   ├── cam_jitter.py            # camera link jitter and R0 gate
-│   └── soak_test.py             # long-run monitor and fault injection
-├── src/pallet_tilt/             # Python reference: camera, geometry, decision, RT app, HMI
-├── tests/                       # Python tests for config, geometry, contract, HMI, RT, soak
+│   └── soak_test.py             # long-run monitor, periodic settings apply, fault injection
+├── src/pallet_tilt/             # Python reference: camera, geometry, decision, RT app, HMI, settings, profiles
+│   └── web/                     # index.html, app.css, app.js local dashboard and Settings assets
+├── tests/                       # Python tests for config, geometry, contract, settings, profiles, HMI, RT, soak
+├── tools/                       # camera node probe and developer utilities
 ├── spikes/                      # exploratory probes and measurements; not part of runtime
 └── requirements.lock.txt        # pinned runtime Python dependencies
 ```

@@ -22,7 +22,13 @@ flowchart LR
     HMI -->|"POST /capture request"| CAPCTL["CaptureControl shared memory<br/>/dev/shm/pallet_tilt_capture"]
     GEO -->|"read request id"| CAPCTL
     LOGW -->|"write ack and filename"| CAPCTL
-    HMI --> UI["Browser UI<br/>/ws pull, /mjpeg fallback<br/>/status, /health, /capture"]
+    HMI -->|"settings request"| SETSHM["Settings mailbox<br/>/dev/shm/pallet_tilt_settings"]
+    SETSHM -->|"read at frame boundary"| CAP
+    CAP -->|"ack and snapshot"| SETSHM
+    SETSHM -->|"wait ack and read"| HMI
+    HMI -->|"profile save, load, pointer"| PROF["data/camera/<br/>profiles, active.json, audit"]
+    PROF -->|"active, last_good, YAML on open"| CAP
+    HMI --> UI["Browser UI<br/>Dashboard, Logs, Settings, About<br/>/ws, /mjpeg, /status, /health, /capture, /api"]
     WATCH["Watchdog thread<br/>CPU 0, SCHED_OTHER"] --> RES
     FAULT["Optional fault-control thread<br/>CPU 0, SCHED_OTHER"] -. "test requests" .-> CAP
     FAULT -. "test requests" .-> LOGW
@@ -74,7 +80,7 @@ not implemented in this repository yet.
 | Decision | `native/src/decision.cpp`, `src/pallet_tilt/decision.py` | Tilt, offset, thresholds | Verdict, reason text, reason bitmask | `OK` when both values exist and are within `max_tilt_deg` and `max_offset_px`; otherwise `NG`; missing geometry is `NO_DETECTION` |
 | Fail-safe | `native/src/watchdog.cpp`, `native/src/rt_core.cpp` | Measured latency, watchdog state | `FAILSAFE` verdict, `DEGRADED` state | Deadline overrun is strict `latency_ms > deadline_ms`; three good frames recover to `RUNNING` |
 | Publication | `native/src/shm.cpp`, `native/src/log_writer.cpp` | `FrameResultV1`, frame, writer job | Shared memory result, health header, preview slot, capture control, JSONL, snapshot, capture PNG | Result and health go to `/dev/shm/pallet_tilt_result`; preview to `/dev/shm/pallet_tilt_preview`; capture request/ack to `/dev/shm/pallet_tilt_capture`; full-resolution snapshot only for `NG` and `FAILSAFE`; clean full-resolution capture PNG for requested captures |
-| Serving | `src/pallet_tilt/hmi.py` | Shared memory result, preview, capture control | Browser UI, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health` | The HMI does not open the camera and does not block the RT process; capture requests are relayed to the writer thread |
+| Serving | `src/pallet_tilt/hmi.py` | Shared memory result, preview, capture control, settings mailbox, profile store | Browser UI and assets, `/ws`, `/mjpeg`, `/capture`, `/captures/<filename>`, `/status`, `/health`, `/api/settings`, `/api/settings/apply`, `/api/settings/mode`, `/api/profiles`, `/api/profiles/save`, `/api/profiles/load`, `/api/profiles/revert`, `/api/events` | The HMI does not open the camera and does not block the RT process; capture requests are relayed to the writer thread, settings requests are applied by `rt-core` at a frame boundary, and profile writes are atomic in `data/camera/` |
 
 ## Timing, queues, and fault behavior
 
@@ -101,18 +107,61 @@ not implemented in this repository yet.
 
 | Endpoint | Behavior |
 |---|---|
-| `/` | HTML page with a `<video>` element and a capture button. JavaScript opens `/ws`, sends a one-byte pull request every 66 ms, draws received JPEG frames to a canvas stream, and sends `POST /capture` on button click |
+| `/` | Local HTML shell for Dashboard, Logs, Settings, and About; loads `/assets/app.css` and `/assets/app.js`. JavaScript opens one `/ws` connection, requests preview frames only for visible Dashboard/Settings pages, draws JPEG frames, polls `/status` and `/api/events`, and implements capture, settings, and profile controls with no external CDN |
+| `/assets/<path>` | Local CSS or JavaScript asset from `src/pallet_tilt/web/`; traversal and non-asset extensions return 404 |
 | `/ws` | WebSocket pull. The client sends a request byte; the server replies with 16 bytes containing big-endian `seq` and `ts_ns`, followed by JPEG bytes from the preview slot. If no preview exists, it sends 16 zero bytes |
 | `/mjpeg` | Multipart JPEG stream from the preview slot at `hmi.pull_interval_ms` (66 ms default) |
-| `/status` | JSON with `tilt_deg`, `offset_px`, `result`, `fps`, `timestamp`, `camera_connected`, `state`, `seq`, `latency_ms`, `age_ms`, `rt_alive`, `rt_state`, `missed`, `deadline_misses`, `writer_dropped`, `ring_depth`, `writer_queue` |
+| `/status` | JSON with `tilt_deg`, `offset_px`, `result`, `fps`, `timestamp`, `camera_connected`, `state`, `seq`, `latency_ms`, `age_ms`, `rt_alive`, `rt_state`, `missed`, `deadline_misses`, `writer_dropped`, `ring_depth`, `writer_queue`, and `thresholds` |
 | `/health` | HTTP 200 when the RT heartbeat is alive and the frame is fresh; otherwise HTTP 503 with `status=degraded` and the same diagnostic fields |
 | `/capture` | `POST` asks the RT writer for one full-resolution capture and waits for the shared-memory acknowledgement. Returns `{ok, filename, url}` on success, 409 while another capture is in progress, 503 when RT is not alive, and 504 on timeout |
 | `/captures/<filename>` | Serves a saved capture PNG from `data/captures/` as a download; invalid or missing names return 404 |
+| `/api/settings` | Returns 200 with schema, actual snapshot values, mode, generation, snapshot sequence, device identity, active profile pointer, and UTF-8 JSON metadata; returns 503 when the RT snapshot is unavailable |
+| `/api/settings/apply` | Validates up to 4 live/tuning entries, writes the settings mailbox, waits for ack, and returns 200 on read-back match, 409 while busy, 422 on validation/rejection, 503 on RT unavailable/restart generation mismatch, 504 on timeout |
+| `/api/settings/mode` | Switches the HMI between `live` and `tuning`; returns 200, 409 when busy, 422 on invalid mode, 503 without RT snapshot |
+| `/api/profiles` | Lists saved revisions and the active pointer |
+| `/api/profiles/save` | Saves current live read-back values as a validated profile revision; returns 201, 409 while busy/tuning, 422 invalid data, 503 unavailable |
+| `/api/profiles/load` | Applies a selected revision in 4-entry chunks and moves the active pointer only after success; returns 200, 404 missing, 409 busy/tuning, 422 camera/validation mismatch, 503 unavailable, 504 timeout |
+| `/api/profiles/revert` | Restores `last_good` pointer; returns 200, 409 busy/tuning, 422 missing fallback, 503 unavailable |
+| `/api/events` | Returns a bounded tail of the JSONL log; `limit` (1..500) and `max_bytes` (1..1048576) cap returned rows and bytes read |
 
 The HMI classifies state from the shared heartbeat and result timestamp:
 `NO_DATA` when the preview heartbeat is stale, `DEGRADED` when the RT health
 state is degraded or the frame is not fresh, otherwise `RUNNING`. The HMI
 serves the UI itself; no X11 server or frontend build step is required.
+
+## Settings and profile flow
+
+```mermaid
+sequenceDiagram
+    participant UI as Browser Settings
+    participant HMI as HMI FastAPI
+    participant SHM as Settings mailbox
+    participant RT as rt-core capture thread
+    participant PROF as data/camera
+    UI->>HMI: GET /api/settings
+    HMI->>SHM: read snapshot and generation
+    SHM-->>HMI: schema, values, mode
+    HMI-->>UI: 200 JSON
+    UI->>HMI: POST /api/settings/apply, up to 4 changes
+    HMI->>HMI: validate batch and single-flight lock
+    HMI->>SHM: request_id, generation, entries
+    RT->>SHM: read request at frame boundary
+    RT->>RT: save old selector/value, write, read-back, rollback on mismatch
+    RT->>SHM: ack and new snapshot
+    HMI->>SHM: wait for ack and generation
+    HMI-->>UI: 200 applied or 409/422/503/504
+    UI->>UI: wait preview seq greater than apply start seq
+    RT->>PROF: on open or reconnect read active, last_good, YAML
+    HMI->>PROF: save revision or move atomic pointer after apply
+```
+
+The settings mailbox is independent from preview and capture shared memory. The
+HMI holds one settings lock across validation, request, and ack wait; a second
+request returns 409. A generation change during the wait returns 503 so a stale
+request is never reported as applied. Profile saving is disabled in `tuning`
+mode; RT restart resets the HMI mode to `live`. On camera open and reconnect,
+`rt-core` applies the active profile, falls back to `last_good`, then to
+`configs/default.yaml` before `StartGrabbing`.
 
 ## End-to-end operational boundary
 

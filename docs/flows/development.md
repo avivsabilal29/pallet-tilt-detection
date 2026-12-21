@@ -33,7 +33,7 @@ Python to C++ while the Python reference stays as the behavioral baseline.
 
 ## Phase map and current status
 
-Status is as of 2026-12-21 on commit `f643e33`. The NUC validation results are
+Status is as of 2026-12-21 on commit `8e4c664` plus the F6 documentation and soak-runner updates. The NUC validation results are
 measurements from the reference NUC11PAH and its i225-V camera NIC. They are
 reported with the condition under which they were measured.
 
@@ -85,6 +85,52 @@ the same `configs/default.yaml` thresholds, and share golden geometry tests.
   the move. No claim of a passed 24-hour gate is made here.
 - S5 calibration and threshold approval.
 - S7 PLC trigger, S8 ML advisory, and optional R4 strict kernel work.
+
+## Dashboard and camera settings phases
+
+The dashboard and camera settings work is tracked as phases F0–F6 in the plan
+and is implemented on top of the `rt-core` and HMI stack:
+
+| Phase | Delivered | Status |
+|---|---|---|
+| F0 | Camera node probe, per-field write/read cost, selector cost, batch gap measurements | Complete. 5 probe runs saved in `data/settings-probe/`; live apply batch limited to 4 entries; Gamma selector/value read-only |
+| F1 | Settings shared-memory contract, 43 field schema, Python/C++ validators, golden tests | Complete. Sanitizer gtest and Python contract tests pass |
+| F2 | Live-safe apply at frame boundary, read-back, rollback, selector restore, snapshot | Complete. Fake-node tests and NUC 600-frame live gate pass; production Auto `Continuous` rejected |
+| F3 | Profile store, active pointer, `last_good`, audit, open/reconnect recovery | Complete. Restart/reconnect/fallback tests pass on the NUC |
+| F4 | HMI settings, mode, profile, event APIs and single-flight locks | Complete. `tests/test_hmi.py` and `tests/test_hmi_settings.py` pass every status path |
+| F5 | Local Dashboard/Logs/Settings/About assets and dynamic Settings renderer | Implemented and tested locally and on the NUC browser; Aviv visual/operator acceptance is the remaining human gate |
+| F6 | NUC image gate, 30-minute apply soak, reconnect/restart profile check, English docs | **Gate not passed.** The rebuilt image, endpoints, browser preview/apply/save, and docs ran on the NUC, but the 30-minute soak failed targeted criteria: p99.9 27.011 ms (target 20), max 30.264 ms (target 30), `writer_dropped` 74, and 74 sequence gaps. Apply was 880/880 successful; memory growth 7.875 MB. The run created 1,832 NG snapshot records and roughly 2,355 new PNGs (~9 GB), which saturated the writer and drove the latency/drop spikes. The full 24-hour R2 gate also remains open |
+
+The 30-minute F6 soak exercises periodic live-safe apply every 2 seconds while
+the camera streams at 25 fps; the result is recorded in the vault plan and
+[../guides/usage.md](../guides/usage.md). It does not replace the 24-hour R2
+duration gate, which stays open until a full production run is completed. The
+failed 30-minute run is retained as a finding, not as a pass.
+
+### Settings and HMI tests
+
+Run the Python suites covering the camera settings contract, profile store, and
+HMI:
+
+```bash
+PYTHONPATH=src python -m pytest tests/test_settings.py tests/test_profiles.py \
+  tests/test_hmi.py tests/test_hmi_settings.py tests/test_hmi_ui.py tests/test_soak.py
+```
+
+The F0 node probe is `tools/camera_settings_probe.py`. It requires the camera to
+be free (stop the runtime service first) and a Python environment with pypylon
+installed, for example on the host or dev image:
+
+```bash
+docker compose stop pallet-tilt
+PYTHONPATH=src python tools/camera_settings_probe.py --help
+PYTHONPATH=src python tools/camera_settings_probe.py --output-dir data/settings-probe
+docker compose start pallet-tilt
+```
+
+Probe output includes per-field write/read/restore timing, selector switching,
+batch apply behavior, and read-back results. Never run the probe while the
+runtime container owns the camera.
 
 ## Development loop
 
