@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "camera_settings_v1.hpp"
 #include "frame_result_v1.hpp"
 
 namespace pallet {
@@ -62,6 +63,43 @@ class CaptureControl {
 
     std::uint64_t request_id() const;
     void write_ack(std::uint64_t request_id, bool ok, const std::string& filename);
+    const std::string& path() const { return path_; }
+
+  private:
+    std::string path_;
+    int fd_ = -1;
+    std::uint8_t* map_ = nullptr;
+};
+
+class SettingsControl {
+  public:
+    explicit SettingsControl(const std::string& path);
+    ~SettingsControl();
+    SettingsControl(const SettingsControl&) = delete;
+    SettingsControl& operator=(const SettingsControl&) = delete;
+
+    void initialize(std::uint64_t generation);
+    std::uint64_t generation() const;
+    std::uint64_t request_id() const;
+    std::uint64_t ack_id() const;
+    std::uint64_t snapshot_seq() const;
+
+    void write_request(std::uint64_t request_id, std::uint64_t generation, std::uint32_t mode,
+                       const SettingsEntry* entries, std::uint32_t count);
+    bool read_request(std::uint64_t& request_id, std::uint64_t& generation_out, std::uint32_t& mode,
+                      SettingsEntry* entries, std::uint32_t capacity, std::uint32_t& count) const;
+
+    void write_ack(std::uint64_t ack_id, std::uint64_t generation, std::uint32_t state,
+                   std::uint32_t error_code, const SettingsEntry* entries, std::uint32_t count);
+    bool read_ack(std::uint64_t request_id, std::uint64_t generation, std::uint32_t& state,
+                  std::uint32_t& error_code, SettingsEntry* entries, std::uint32_t capacity,
+                  std::uint32_t& count) const;
+
+    std::uint64_t write_snapshot(std::uint64_t generation, const SettingsSnapshotMeta& meta,
+                                 const SettingsEntry* entries, std::uint32_t count);
+    bool read_snapshot(std::uint64_t& generation_out, std::uint64_t& seq, SettingsSnapshotMeta& meta,
+                       SettingsEntry* entries, std::uint32_t capacity, std::uint32_t& count) const;
+
     const std::string& path() const { return path_; }
 
   private:

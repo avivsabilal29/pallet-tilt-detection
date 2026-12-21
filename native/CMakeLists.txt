@@ -22,6 +22,7 @@ add_library(pallet_core STATIC
     src/detect.cpp
     src/geometry.cpp
     src/decision.cpp
+    src/camera_settings.cpp
     src/shm.cpp
 )
 target_include_directories(pallet_core PUBLIC include)
@@ -68,6 +69,7 @@ add_executable(native_tests
     tests/geometry_test.cpp
     tests/decision_test.cpp
     tests/contract_test.cpp
+    tests/camera_settings_test.cpp
 )
 target_link_libraries(native_tests PRIVATE
     pallet_core

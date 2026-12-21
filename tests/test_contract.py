@@ -7,7 +7,7 @@ import struct
 
 import pytest
 
-from pallet_tilt import shm
+from pallet_tilt import settings, shm
 from pallet_tilt.decision import (
     REASON_FAILSAFE,
     REASON_NO_DETECTION,
@@ -251,3 +251,151 @@ def test_capture_control_layout_and_request_ack_roundtrip(tmp_path):
             assert struct.unpack_from("<I", mm, 28)[0] == 0
         finally:
             mm.close()
+
+
+def test_settings_control_layout_and_request_ack_snapshot_roundtrip(tmp_path):
+    path = tmp_path / "settings.shm"
+    with shm.SettingsControl(path, reset=True) as control:
+        control.initialize(77)
+        assert control.generation() == 77
+        assert control.request_id() == 0
+        assert control.ack_id() == 0
+        assert control.snapshot_seq() == 0
+        assert control.read_request() is None
+        assert control.read_snapshot() is None
+
+        entries = [
+            settings.make_entry("exposure_us", 36000.0),
+            settings.make_entry("gain_raw", 239),
+            settings.make_entry("balance_ratio_abs", 1.75, "Red"),
+        ]
+        control.write_request(4242, 77, shm.SETTINGS_MODE_LIVE, entries)
+        assert control.request_id() == 4242
+        request = control.read_request()
+        assert request is not None
+        assert request["request_id"] == 4242
+        assert request["generation"] == 77
+        assert request["mode"] == shm.SETTINGS_MODE_LIVE
+        assert request["count"] == 3
+        assert request["entries"][0].field_id == settings.FieldId.EXPOSURE_US
+        assert request["entries"][0].value_f64 == pytest.approx(36000.0)
+        assert request["entries"][2].selector_id == settings.SelectorId.RED
+
+        # Ack belum dipublikasikan: state pending dan ack_id nol.
+        assert control.read_ack(4242, 77) is None
+        ack_entries = [settings.make_entry("exposure_us", 36000.0)]
+        control.write_ack(4242, 77, shm.SETTINGS_ACK_APPLIED, 0, ack_entries)
+        assert control.ack_id() == 4242
+        ack = control.read_ack(4242, 77)
+        assert ack is not None
+        assert ack["state"] == shm.SETTINGS_ACK_APPLIED
+        assert ack["error_code"] == 0
+        assert ack["count"] == 1
+        assert ack["entries"][0].value_f64 == pytest.approx(36000.0)
+        assert control.read_ack(4243, 77) is None
+        assert control.read_ack(4242, 78) is None
+
+        meta = {
+            "device_model": "acA1920-40gc",
+            "device_serial": "24173813",
+            "device_firmware": "107761-06;U;acA1920_40g;V1.5-4;1",
+            "captured_at_ns": 123456789,
+        }
+        assert control.write_snapshot(77, meta, entries) == 1
+        assert control.snapshot_seq() == 1
+        snapshot = control.read_snapshot()
+        assert snapshot is not None
+        assert snapshot["generation"] == 77
+        assert snapshot["seq"] == 1
+        assert snapshot["meta"]["device_model"] == "acA1920-40gc"
+        assert snapshot["meta"]["device_serial"] == "24173813"
+        assert snapshot["meta"]["entry_count"] == 3
+        assert snapshot["meta"]["captured_at_ns"] == 123456789
+        assert snapshot["count"] == 3
+        assert snapshot["entries"][1].value_i64 == 239
+
+    with open(path, "r+b") as handle:
+        mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+        try:
+            assert struct.unpack_from("<I", mm, 0)[0] == shm.SETTINGS_MAGIC
+            assert struct.unpack_from("<I", mm, 4)[0] == shm.SETTINGS_LAYOUT_VERSION
+            assert struct.unpack_from("<Q", mm, 8)[0] == 77
+            assert struct.unpack_from("<Q", mm, 16)[0] == 4242
+            assert struct.unpack_from("<I", mm, 24)[0] == shm.SETTINGS_MODE_LIVE
+            assert struct.unpack_from("<I", mm, 28)[0] == 3
+            assert struct.unpack_from("<Q", mm, 32)[0] == 4242
+            assert struct.unpack_from("<I", mm, 40)[0] == shm.SETTINGS_ACK_APPLIED
+            assert struct.unpack_from("<I", mm, 44)[0] == 0
+            assert struct.unpack_from("<Q", mm, 56)[0] == 1
+            assert struct.unpack_from("<I", mm, 64)[0] % 2 == 0
+        finally:
+            mm.close()
+
+
+def test_settings_torn_request_ack_and_snapshot_rejected(tmp_path):
+    path = tmp_path / "settings_torn.shm"
+    entry = settings.make_entry("gain_raw", 240)
+    with shm.SettingsControl(path, reset=True) as control:
+        control.initialize(7)
+        entry_bytes = bytes(entry)
+
+        # Request payload dan metadata sudah ditulis, request_id belum.
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                mm[shm.SETTINGS_REQUEST_OFFSET : shm.SETTINGS_REQUEST_OFFSET + len(entry_bytes)] = entry_bytes
+                struct.pack_into("<Q", mm, shm.SETTINGS_GENERATION_OFFSET, 7)
+                struct.pack_into("<I", mm, shm.SETTINGS_REQUEST_MODE_OFFSET, shm.SETTINGS_MODE_LIVE)
+                struct.pack_into("<I", mm, shm.SETTINGS_REQUEST_COUNT_OFFSET, 1)
+            finally:
+                mm.close()
+        assert control.read_request() is None
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                struct.pack_into("<Q", mm, shm.SETTINGS_REQUEST_ID_OFFSET, 77)
+            finally:
+                mm.close()
+        request = control.read_request()
+        assert request is not None and request["request_id"] == 77
+        assert request["entries"][0].value_i64 == 240
+
+        # Ack payload dan state sudah ditulis, ack_id belum.
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                mm[shm.SETTINGS_ACK_OFFSET : shm.SETTINGS_ACK_OFFSET + len(entry_bytes)] = entry_bytes
+                struct.pack_into("<Q", mm, shm.SETTINGS_GENERATION_OFFSET, 7)
+                struct.pack_into("<I", mm, shm.SETTINGS_ACK_STATE_OFFSET, shm.SETTINGS_ACK_APPLIED)
+                struct.pack_into("<I", mm, shm.SETTINGS_ACK_ERROR_OFFSET, 0)
+                struct.pack_into("<I", mm, shm.SETTINGS_ACK_COUNT_OFFSET, 1)
+            finally:
+                mm.close()
+        assert control.read_ack(77, 7) is None
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                struct.pack_into("<Q", mm, shm.SETTINGS_ACK_ID_OFFSET, 77)
+            finally:
+                mm.close()
+        ack = control.read_ack(77, 7)
+        assert ack is not None and ack["state"] == shm.SETTINGS_ACK_APPLIED
+        assert ack["entries"][0].value_i64 == 240
+
+        meta = {"device_model": "acA1920-40gc"}
+        control.write_snapshot(7, meta, [entry])
+        assert control.read_snapshot() is not None
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                struct.pack_into("<I", mm, shm.SETTINGS_SNAPSHOT_SEQLOCK_OFFSET, 1)
+            finally:
+                mm.close()
+        assert control.read_snapshot() is None
+        with open(path, "r+b") as handle:
+            mm = mmap.mmap(handle.fileno(), shm.SETTINGS_SHM_SIZE)
+            try:
+                struct.pack_into("<I", mm, shm.SETTINGS_SNAPSHOT_SEQLOCK_OFFSET, 2)
+            finally:
+                mm.close()
+        assert control.read_snapshot() is not None

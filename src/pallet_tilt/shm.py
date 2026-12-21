@@ -101,9 +101,52 @@ CAPTURE_ACK_PENDING = 0
 CAPTURE_ACK_SAVED = 1
 CAPTURE_ACK_ERROR = 2
 
+SETTINGS_MAGIC = 0x50545353  # "PTSS"
+SETTINGS_LAYOUT_VERSION = 1
+SETTINGS_HEADER_SIZE = 128
+SETTINGS_ENTRY_SIZE = 32
+SETTINGS_MAX_REQUEST_ENTRIES = 16
+SETTINGS_MAX_APPLY_ENTRIES = 4
+SETTINGS_MAX_SNAPSHOT_ENTRIES = 128
+SETTINGS_REQUEST_OFFSET = 128
+SETTINGS_REQUEST_BYTES = SETTINGS_MAX_REQUEST_ENTRIES * SETTINGS_ENTRY_SIZE
+SETTINGS_ACK_OFFSET = 640
+SETTINGS_ACK_BYTES = SETTINGS_MAX_REQUEST_ENTRIES * SETTINGS_ENTRY_SIZE
+SETTINGS_SNAPSHOT_META_OFFSET = 1152
+SETTINGS_SNAPSHOT_META_SIZE = 256
+SETTINGS_SNAPSHOT_ENTRIES_OFFSET = 1408
+SETTINGS_SNAPSHOT_ENTRIES_BYTES = SETTINGS_MAX_SNAPSHOT_ENTRIES * SETTINGS_ENTRY_SIZE
+SETTINGS_SHM_SIZE = 16384
+
+SETTINGS_MAGIC_OFFSET = 0
+SETTINGS_VERSION_OFFSET = 4
+SETTINGS_GENERATION_OFFSET = 8
+SETTINGS_REQUEST_ID_OFFSET = 16
+SETTINGS_REQUEST_MODE_OFFSET = 24
+SETTINGS_REQUEST_COUNT_OFFSET = 28
+SETTINGS_ACK_ID_OFFSET = 32
+SETTINGS_ACK_STATE_OFFSET = 40
+SETTINGS_ACK_ERROR_OFFSET = 44
+SETTINGS_ACK_COUNT_OFFSET = 48
+SETTINGS_SNAPSHOT_SEQ_OFFSET = 56
+SETTINGS_SNAPSHOT_SEQLOCK_OFFSET = 64
+SETTINGS_SNAPSHOT_COUNT_OFFSET = 68
+
+SETTINGS_DEVICE_MODEL_MAX = 64
+SETTINGS_DEVICE_SERIAL_MAX = 32
+SETTINGS_DEVICE_FIRMWARE_MAX = 96
+
+SETTINGS_MODE_LIVE = 0
+SETTINGS_MODE_TUNING = 1
+SETTINGS_ACK_PENDING = 0
+SETTINGS_ACK_APPLIED = 1
+SETTINGS_ACK_REJECTED = 2
+SETTINGS_ACK_FAILED = 3
+
 DEFAULT_RESULT_PATH = "/dev/shm/pallet_tilt_result"
 DEFAULT_PREVIEW_PATH = "/dev/shm/pallet_tilt_preview"
 DEFAULT_CAPTURE_PATH = "/dev/shm/pallet_tilt_capture"
+DEFAULT_SETTINGS_PATH = "/dev/shm/pallet_tilt_settings"
 
 
 def result_path_from_env() -> str:
@@ -116,6 +159,10 @@ def preview_path_from_env() -> str:
 
 def capture_path_from_env() -> str:
     return os.environ.get("PALLET_SHM_CAPTURE", DEFAULT_CAPTURE_PATH)
+
+
+def settings_path_from_env() -> str:
+    return os.environ.get("PALLET_SHM_SETTINGS", DEFAULT_SETTINGS_PATH)
 
 
 def result_seqlock_offset(slot: int) -> int:
@@ -546,4 +593,287 @@ class CaptureControl:
             "ack_id": ack_id,
             "state": state,
             "filename": filename,
+        }
+
+
+class SettingsEntry(ctypes.Structure):
+    """Entry fixed-layout untuk mailbox settings v1; 32 byte."""
+
+    _fields_ = [
+        ("field_id", ctypes.c_uint16),
+        ("selector_id", ctypes.c_uint16),
+        ("flags", ctypes.c_uint32),
+        ("value_i64", ctypes.c_int64),
+        ("value_f64", ctypes.c_double),
+        ("error_code", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class SettingsSnapshotMeta(ctypes.Structure):
+    """Metadata snapshot settings v1; 256 byte."""
+
+    _fields_ = [
+        ("device_model", ctypes.c_char * SETTINGS_DEVICE_MODEL_MAX),
+        ("device_serial", ctypes.c_char * SETTINGS_DEVICE_SERIAL_MAX),
+        ("device_firmware", ctypes.c_char * SETTINGS_DEVICE_FIRMWARE_MAX),
+        ("captured_at_ns", ctypes.c_uint64),
+        ("entry_count", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint8 * 48),
+    ]
+
+
+SETTINGS_ENTRY_ACTUAL_SIZE = ctypes.sizeof(SettingsEntry)
+SETTINGS_SNAPSHOT_META_ACTUAL_SIZE = ctypes.sizeof(SettingsSnapshotMeta)
+SETTINGS_ENTRY_OFFSETS = {
+    name: getattr(SettingsEntry, name).offset for name, _ in SettingsEntry._fields_
+}
+
+
+def _settings_meta_bytes(meta: dict) -> bytes:
+    obj = SettingsSnapshotMeta()
+    model = str(meta.get("device_model", "")).encode("utf-8")[: SETTINGS_DEVICE_MODEL_MAX - 1]
+    serial = str(meta.get("device_serial", "")).encode("utf-8")[: SETTINGS_DEVICE_SERIAL_MAX - 1]
+    firmware = str(meta.get("device_firmware", "")).encode("utf-8")[: SETTINGS_DEVICE_FIRMWARE_MAX - 1]
+    obj.device_model = model
+    obj.device_serial = serial
+    obj.device_firmware = firmware
+    obj.captured_at_ns = int(meta.get("captured_at_ns", 0)) & 0xFFFFFFFFFFFFFFFF
+    obj.entry_count = int(meta.get("entry_count", 0)) & 0xFFFFFFFF
+    return bytes(obj)
+
+
+def _settings_meta_dict(raw: bytes) -> dict:
+    obj = SettingsSnapshotMeta.from_buffer_copy(raw)
+    def _text(field: bytes | str) -> str:
+        if isinstance(field, str):
+            return field.split("\x00", 1)[0]
+        return field.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    return {
+        "device_model": _text(obj.device_model),
+        "device_serial": _text(obj.device_serial),
+        "device_firmware": _text(obj.device_firmware),
+        "captured_at_ns": int(obj.captured_at_ns),
+        "entry_count": int(obj.entry_count),
+    }
+
+
+class SettingsControl:
+    """Mailbox settings v1: request, ack, dan snapshot nilai aktual."""
+
+    def __init__(self, path: str | Path = DEFAULT_SETTINGS_PATH, reset: bool = False):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o666)
+        self._fd = fd
+        if os.fstat(fd).st_size < SETTINGS_SHM_SIZE:
+            os.ftruncate(fd, SETTINGS_SHM_SIZE)
+        self._mm = mmap.mmap(fd, SETTINGS_SHM_SIZE)
+        magic = struct.unpack_from("<I", self._mm, SETTINGS_MAGIC_OFFSET)[0]
+        layout = struct.unpack_from("<I", self._mm, SETTINGS_VERSION_OFFSET)[0]
+        if reset or magic != SETTINGS_MAGIC or layout != SETTINGS_LAYOUT_VERSION:
+            self.initialize(0)
+
+    def close(self) -> None:
+        try:
+            self._mm.close()
+        except Exception:
+            pass
+        try:
+            os.close(self._fd)
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _zero(self, offset: int, size: int) -> None:
+        self._mm[offset : offset + size] = b"\x00" * size
+
+    def initialize(self, generation: int = 0) -> None:
+        self._mm[:SETTINGS_SHM_SIZE] = b"\x00" * SETTINGS_SHM_SIZE
+        struct.pack_into("<I", self._mm, SETTINGS_MAGIC_OFFSET, SETTINGS_MAGIC)
+        struct.pack_into("<I", self._mm, SETTINGS_VERSION_OFFSET, SETTINGS_LAYOUT_VERSION)
+        struct.pack_into("<Q", self._mm, SETTINGS_GENERATION_OFFSET, int(generation) & 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_STATE_OFFSET, SETTINGS_ACK_PENDING)
+        struct.pack_into("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET, 0)
+
+    def generation(self) -> int:
+        return int(struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0])
+
+    def request_id(self) -> int:
+        return int(struct.unpack_from("<Q", self._mm, SETTINGS_REQUEST_ID_OFFSET)[0])
+
+    def ack_id(self) -> int:
+        return int(struct.unpack_from("<Q", self._mm, SETTINGS_ACK_ID_OFFSET)[0])
+
+    def snapshot_seq(self) -> int:
+        return int(struct.unpack_from("<Q", self._mm, SETTINGS_SNAPSHOT_SEQ_OFFSET)[0])
+
+    def write_request(self, request_id: int, generation: int, mode: int, entries: list[SettingsEntry]) -> None:
+        if len(entries) > SETTINGS_MAX_REQUEST_ENTRIES:
+            raise ValueError("request settings melebihi 16 entry")
+        request_id = int(request_id) & 0xFFFFFFFFFFFFFFFF
+        generation = int(generation) & 0xFFFFFFFFFFFFFFFF
+        # Reset ack ke pending dan tulis payload dulu; request_id dipublikasikan terakhir.
+        struct.pack_into("<Q", self._mm, SETTINGS_ACK_ID_OFFSET, 0)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_STATE_OFFSET, SETTINGS_ACK_PENDING)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_ERROR_OFFSET, 0)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_COUNT_OFFSET, 0)
+        self._zero(SETTINGS_ACK_OFFSET, SETTINGS_ACK_BYTES)
+        self._zero(SETTINGS_REQUEST_OFFSET, SETTINGS_REQUEST_BYTES)
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, SettingsEntry):
+                raise TypeError("entries harus SettingsEntry")
+            offset = SETTINGS_REQUEST_OFFSET + index * SETTINGS_ENTRY_SIZE
+            self._mm[offset : offset + SETTINGS_ENTRY_SIZE] = bytes(entry)
+        struct.pack_into("<Q", self._mm, SETTINGS_GENERATION_OFFSET, generation)
+        struct.pack_into("<I", self._mm, SETTINGS_REQUEST_MODE_OFFSET, int(mode) & 0xFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_REQUEST_COUNT_OFFSET, len(entries))
+        struct.pack_into("<Q", self._mm, SETTINGS_REQUEST_ID_OFFSET, request_id)
+
+    def read_request(self) -> dict | None:
+        magic = struct.unpack_from("<I", self._mm, SETTINGS_MAGIC_OFFSET)[0]
+        layout = struct.unpack_from("<I", self._mm, SETTINGS_VERSION_OFFSET)[0]
+        if magic != SETTINGS_MAGIC or layout != SETTINGS_LAYOUT_VERSION:
+            return None
+        request_id = struct.unpack_from("<Q", self._mm, SETTINGS_REQUEST_ID_OFFSET)[0]
+        if request_id == 0:
+            return None
+        generation = struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0]
+        mode = struct.unpack_from("<I", self._mm, SETTINGS_REQUEST_MODE_OFFSET)[0]
+        count = struct.unpack_from("<I", self._mm, SETTINGS_REQUEST_COUNT_OFFSET)[0]
+        if count > SETTINGS_MAX_REQUEST_ENTRIES:
+            return None
+        entries = []
+        for index in range(count):
+            offset = SETTINGS_REQUEST_OFFSET + index * SETTINGS_ENTRY_SIZE
+            entries.append(SettingsEntry.from_buffer_copy(bytes(self._mm[offset : offset + SETTINGS_ENTRY_SIZE])))
+        request_id2 = struct.unpack_from("<Q", self._mm, SETTINGS_REQUEST_ID_OFFSET)[0]
+        generation2 = struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0]
+        if request_id2 != request_id or generation2 != generation:
+            return None
+        return {
+            "request_id": int(request_id),
+            "generation": int(generation),
+            "mode": int(mode),
+            "count": int(count),
+            "entries": entries,
+        }
+
+    def write_ack(self, ack_id: int, generation: int, state: int, error_code: int, entries: list[SettingsEntry]) -> None:
+        if len(entries) > SETTINGS_MAX_REQUEST_ENTRIES:
+            raise ValueError("ack settings melebihi 16 entry")
+        ack_id = int(ack_id) & 0xFFFFFFFFFFFFFFFF
+        self._zero(SETTINGS_ACK_OFFSET, SETTINGS_ACK_BYTES)
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, SettingsEntry):
+                raise TypeError("entries harus SettingsEntry")
+            offset = SETTINGS_ACK_OFFSET + index * SETTINGS_ENTRY_SIZE
+            self._mm[offset : offset + SETTINGS_ENTRY_SIZE] = bytes(entry)
+        struct.pack_into("<Q", self._mm, SETTINGS_GENERATION_OFFSET, int(generation) & 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_STATE_OFFSET, int(state) & 0xFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_ERROR_OFFSET, int(error_code) & 0xFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_ACK_COUNT_OFFSET, len(entries))
+        struct.pack_into("<Q", self._mm, SETTINGS_ACK_ID_OFFSET, ack_id)
+
+    def read_ack(self, request_id: int, generation: int) -> dict | None:
+        magic = struct.unpack_from("<I", self._mm, SETTINGS_MAGIC_OFFSET)[0]
+        layout = struct.unpack_from("<I", self._mm, SETTINGS_VERSION_OFFSET)[0]
+        if magic != SETTINGS_MAGIC or layout != SETTINGS_LAYOUT_VERSION:
+            return None
+        ack_id = struct.unpack_from("<Q", self._mm, SETTINGS_ACK_ID_OFFSET)[0]
+        if ack_id == 0 or int(ack_id) != int(request_id):
+            return None
+        stored_generation = struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0]
+        if int(stored_generation) != int(generation):
+            return None
+        state = struct.unpack_from("<I", self._mm, SETTINGS_ACK_STATE_OFFSET)[0]
+        if state == SETTINGS_ACK_PENDING:
+            return None
+        error_code = struct.unpack_from("<I", self._mm, SETTINGS_ACK_ERROR_OFFSET)[0]
+        count = struct.unpack_from("<I", self._mm, SETTINGS_ACK_COUNT_OFFSET)[0]
+        if count > SETTINGS_MAX_REQUEST_ENTRIES:
+            return None
+        entries = []
+        for index in range(count):
+            offset = SETTINGS_ACK_OFFSET + index * SETTINGS_ENTRY_SIZE
+            entries.append(SettingsEntry.from_buffer_copy(bytes(self._mm[offset : offset + SETTINGS_ENTRY_SIZE])))
+        ack_id2 = struct.unpack_from("<Q", self._mm, SETTINGS_ACK_ID_OFFSET)[0]
+        generation2 = struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0]
+        if ack_id2 != ack_id or generation2 != stored_generation:
+            return None
+        return {
+            "ack_id": int(ack_id),
+            "generation": int(stored_generation),
+            "state": int(state),
+            "error_code": int(error_code),
+            "count": int(count),
+            "entries": entries,
+        }
+
+    def write_snapshot(self, generation: int, meta: dict, entries: list[SettingsEntry]) -> int:
+        if len(entries) > SETTINGS_MAX_SNAPSHOT_ENTRIES:
+            raise ValueError("snapshot settings melebihi 128 entry")
+        for entry in entries:
+            if not isinstance(entry, SettingsEntry):
+                raise TypeError("entries harus SettingsEntry")
+        seq = self.snapshot_seq()
+        new_seq = (seq + 1) & 0xFFFFFFFFFFFFFFFF
+        lock = struct.unpack_from("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET)[0]
+        odd = (lock + 1) & 0xFFFFFFFF
+        if odd % 2 == 0:
+            odd = (odd + 1) & 0xFFFFFFFF
+        struct.pack_into("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET, odd)
+        self._zero(SETTINGS_SNAPSHOT_META_OFFSET, SETTINGS_SNAPSHOT_META_SIZE)
+        self._zero(SETTINGS_SNAPSHOT_ENTRIES_OFFSET, SETTINGS_SNAPSHOT_ENTRIES_BYTES)
+        meta_bytes = _settings_meta_bytes({**meta, "entry_count": len(entries)})
+        self._mm[
+            SETTINGS_SNAPSHOT_META_OFFSET : SETTINGS_SNAPSHOT_META_OFFSET + SETTINGS_SNAPSHOT_META_SIZE
+        ] = meta_bytes
+        for index, entry in enumerate(entries):
+            offset = SETTINGS_SNAPSHOT_ENTRIES_OFFSET + index * SETTINGS_ENTRY_SIZE
+            self._mm[offset : offset + SETTINGS_ENTRY_SIZE] = bytes(entry)
+        struct.pack_into("<Q", self._mm, SETTINGS_SNAPSHOT_SEQ_OFFSET, new_seq)
+        struct.pack_into("<Q", self._mm, SETTINGS_GENERATION_OFFSET, int(generation) & 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into("<I", self._mm, SETTINGS_SNAPSHOT_COUNT_OFFSET, len(entries))
+        even = (odd + 1) & 0xFFFFFFFF
+        struct.pack_into("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET, even)
+        return int(new_seq)
+
+    def read_snapshot(self) -> dict | None:
+        magic = struct.unpack_from("<I", self._mm, SETTINGS_MAGIC_OFFSET)[0]
+        layout = struct.unpack_from("<I", self._mm, SETTINGS_VERSION_OFFSET)[0]
+        if magic != SETTINGS_MAGIC or layout != SETTINGS_LAYOUT_VERSION:
+            return None
+        lock1 = struct.unpack_from("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET)[0]
+        if lock1 == 0 or lock1 % 2 == 1:
+            return None
+        seq = struct.unpack_from("<Q", self._mm, SETTINGS_SNAPSHOT_SEQ_OFFSET)[0]
+        generation = struct.unpack_from("<Q", self._mm, SETTINGS_GENERATION_OFFSET)[0]
+        count = struct.unpack_from("<I", self._mm, SETTINGS_SNAPSHOT_COUNT_OFFSET)[0]
+        if count > SETTINGS_MAX_SNAPSHOT_ENTRIES:
+            return None
+        meta_raw = bytes(
+            self._mm[SETTINGS_SNAPSHOT_META_OFFSET : SETTINGS_SNAPSHOT_META_OFFSET + SETTINGS_SNAPSHOT_META_SIZE]
+        )
+        entries = []
+        for index in range(count):
+            offset = SETTINGS_SNAPSHOT_ENTRIES_OFFSET + index * SETTINGS_ENTRY_SIZE
+            entries.append(SettingsEntry.from_buffer_copy(bytes(self._mm[offset : offset + SETTINGS_ENTRY_SIZE])))
+        lock2 = struct.unpack_from("<I", self._mm, SETTINGS_SNAPSHOT_SEQLOCK_OFFSET)[0]
+        seq2 = struct.unpack_from("<Q", self._mm, SETTINGS_SNAPSHOT_SEQ_OFFSET)[0]
+        if lock2 != lock1 or lock2 % 2 == 1 or seq2 != seq:
+            return None
+        meta = _settings_meta_dict(meta_raw)
+        return {
+            "generation": int(generation),
+            "seq": int(seq),
+            "meta": meta,
+            "count": int(count),
+            "entries": entries,
         }
