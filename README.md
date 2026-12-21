@@ -1,203 +1,151 @@
 # Pallet Tilt Detection
 
-Industrial camera pipeline for pallet stack alignment and tilt checks: Basler
-`acA1920-40gc` GigE camera, Pylon/GigE Vision acquisition, OpenCV geometry, and
-a FastAPI HMI served over HTTP. The runtime image contains the C++ `rt-core`
-plus the Python HMI, and runs with host networking so the camera and LAN share
-the host network namespace.
+Pallet tilt detection is an industrial camera system for checking pallet-stack
+alignment and tilt. A Basler `acA1920-40gc` GigE camera captures 1920x1200
+frames, a real-time process measures stack tilt and offset with classical
+OpenCV geometry, and a browser HMI shows the result, preview stream, state, and
+counters. The runtime is packaged as a Docker image for Ubuntu 24.04 LTS so the
+same stack can be moved to another PC without rebuilding on arrival.
 
-## Prerequisites (target PC)
+The detailed documentation lives in [docs/](docs/README.md). Each subfolder
+under `docs/` has its own README explaining the files in that folder.
 
-- Ubuntu 24.04 LTS amd64 (validated target) with Docker Engine and Compose v2
-- `curl` and `git`
-- Camera on a dedicated Gigabit Ethernet port, static camera address
-  `172.16.2.51/24` (host alias `172.16.2.10/24`)
-- Wi-Fi or another NIC for the LAN/HMI; do not put the camera stream and LAN
-  traffic on the same bridge
-- For the NUC11PAH: camera NIC `enp88s0`, MAC `88:ae:dd:02:d1:a8`
+## What is in this project
 
-Install Docker Engine on Ubuntu 24.04 (Docker Desktop is not used on Linux):
+- **Real-time vision path (`rt-core`)**: C++17 process for camera capture,
+  preprocess, Hough-line tilt detection, contour object detection, offset and
+  verdict calculation, watchdog, shared-memory publication, and asynchronous
+  logging.
+- **Python reference and HMI**: FastAPI/uvicorn web process serving the
+  dashboard, WebSocket preview pull, MJPEG fallback, `/status`,
+  and `/health`; Python geometry and `rt_app` remain the behavioral reference
+  and fallback runtime.
+- **Shared-memory contract**: fixed `FrameResult v1` result layout, health
+  header, and preview JPEG slot with golden tests in Python and C++.
+- **Portable Docker deployment**: multi-stage image, Compose runtime and dev
+  overlays, build/export/load/run scripts, and offline tar transfer to a clean
+  Ubuntu host.
+- **Host and camera tooling**: camera NIC bootstrap by MAC and subnet alias,
+  host network tuning, camera jitter gate, soak and fault-injection runner, and
+  camera probes.
+- **Test suites**: Python tests for config, geometry, decision, shared-memory
+  contract, HMI, RT behavior, and soak reporting; native GoogleTest for geometry,
+  decision, and contract; sanitizer build gate in the image.
+- **Optional training path (planned)**: S5 calibration on real pallet data and
+  S8 YOLO OBB advisory inference. The repository currently ships the classical
+  pipeline only.
 
-```bash
-sudo apt-get update
-sudo apt-get install -y ca-certificates curl gnupg git
-sudo install -m 0755 -d /etc/apt/keyrings
-sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
-sudo chmod a+r /etc/apt/keyrings/docker.asc
-echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "$VERSION_CODENAME") stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-sudo apt-get update
-sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-sudo usermod -aG docker "$USER"
-sudo systemctl enable --now docker
-```
+## Current status
 
-Log out and back in after adding the user to the `docker` group.
+Status is from 2026-12-21 at commit `f643e33`.
 
-## Run from source (development host)
+- **Supported target:** Ubuntu 24.04 LTS amd64 with Docker Engine and Compose v2.
+  Windows 11 plus Docker Desktop was dropped on 2026-12-21.
+- **Completed and validated:** S0 Docker skeleton and probe, S1 camera NIC
+  bootstrap, R0 camera link gate on the NUC, S2 Python reference pipeline, S3
+  HMI and shared-memory contract, R1 Python RT hardening, R3 C++ `rt-core`
+  600-frame latency gate, and S6 portable image move to the clean NUC.
+- **Partial:** R2 soak and fault injection scripts exist; `disk_fill` passed in
+  a 12 MB tmpfs. A C++ 24-hour soak ran for 7.88 hours and was paused for NUC
+  relocation after 706,329 frames, with 0 missed frames and 0 deadline misses in
+  the partial run. The full 24-hour gate is still open.
+- **Not started or deferred:** S5 real-data calibration and final thresholds,
+  S7 Modbus TCP trigger, S8 optional YOLO OBB advisory inference, and optional
+  R4 RT kernel validation.
+- **Runtime facts:** the default image runs `/app/bin/rt-core` with Python HMI;
+  the Python `rt_app` is a fallback and reference. The current trigger mode is
+  free-run `Off` at 25 fps. `max_tilt_deg=1.0` and `max_offset_px=20.0` are
+  provisional.
+- **Measured latency:** the NUC 600-frame R3 gate measured p99.9 15.257 ms and
+  max 15.257 ms at 25.01 fps with 0 drops. The NUC i225 camera link passed the
+  1800 s R0 gate with packet size `4096`; packet `8984` failed on this port.
+  See [docs/flows/development.md](docs/flows/development.md) for conditions and
+  evidence.
 
-```bash
-git clone https://github.com/avivsabilal29/pallet-tilt-detection.git
-cd pallet-tilt-detection
-```
+## Quick start
 
-Create a local `.env` next to `docker-compose.yml` on the target (ignored by git)
-so plain `docker compose up -d` uses the right NIC:
-
-```dotenv
-CAMERA_IFACE_MAC=88:ae:dd:02:d1:a8
-APP_PORT=8080
-```
-
-Then:
-
-```bash
-scripts/build.sh          # docker compose build (runtime target)
-scripts/run.sh            # docker compose up -d + wait for /health
-```
-
-On a clean target without `.env`, set `CAMERA_IFACE_MAC` in the environment
-before running Compose; the laptop development dongle MAC
-`00:e0:4c:68:12:97` is only the fallback default.
-
-Open `http://127.0.0.1:8080/` for the HMI. Useful endpoints:
-
-- `/health` returns 200 when the RT process is alive and a fresh frame is available
-- `/status` returns the current tilt, offset, verdict, fps, latency counters
-- `/ws` WebSocket pull stream of latest preview frames
-- `/mjpeg` MJPEG fallback stream
-
-Probe the camera without starting the service (stop the service first if the
-camera is already held by `rt-core`):
-
-```bash
-docker compose stop pallet-tilt
-docker compose run --rm pallet-tilt /app/bin/probe --quick
-docker compose run --rm pallet-tilt python -m pallet_tilt.probe
-docker compose start pallet-tilt
-```
-
-The Python probe with no `--quick` grabs one 1920x1200 frame and prints its
-dtype and mean intensity.
-
-## Portable move to a clean PC (offline tar)
-
-On the machine that already has the built runtime image:
-
-```bash
-scripts/build.sh
-scripts/export_image.sh            # writes pallet-tilt-1.0.0.tar.gz
-```
-
-The measured archive from the R3 runtime image (`rtcore.binary=/app/bin/rt-core`,
-`pylon.version=7.5.0.15658`) is **379 MB** with
-sha256 `3ff4fb33f2a7ddf4bf8cfea1e2a5c73482e83ca4ed01ebc4f26de57512f3b261`.
-
-Copy the repository folder (without `.venv`, `data/`, `spikes/`, or local
-`*.tar.gz`) and `pallet-tilt-1.0.0.tar.gz` to the target PC. On a clean target:
+Run from the repository root on Ubuntu 24.04 with Docker Engine and Compose v2:
 
 ```bash
 cat > .env <<'ENV'
-CAMERA_IFACE_MAC=88:ae:dd:02:d1:a8
+CAMERA_IFACE_MAC=<camera-NIC-MAC>
 APP_PORT=8080
+PALLET_CAM_PACKET_SIZE=4096
 ENV
-scripts/load_image.sh ./pallet-tilt-1.0.0.tar.gz
+scripts/build.sh
 scripts/run.sh
 ```
 
-`docker load` must be followed by `docker compose up -d` without a rebuild; the
-loaded `pallet-tilt:1.0.0` image satisfies the Compose `image:` entry. The
-target does not need a registry or internet access for the runtime image.
-Measured on the clean NUC11PAH target: `docker load` 18 s, `scripts/run.sh`
-(including Docker health) 6 s, total 24 s from the tar.
+Then open `http://127.0.0.1:8080/`. On the reference NUC the camera NIC MAC is
+`88:ae:dd:02:d1:a8`; set the value for the actual host. The full install,
+configuration, host tuning, probe, offline move, and troubleshooting guide is
+[docs/guides/usage.md](docs/guides/usage.md).
 
-## Host networking and camera subnet
+## Repository structure
 
-The container uses `network_mode: host`. `docker/entrypoint.sh` finds the NIC
-by `CAMERA_IFACE_MAC` (colon, dash, and uppercase input are normalized) and
-adds `CAMERA_SUBNET_IP=172.16.2.10/24` only when the interface has no IPv4
-address in that subnet yet. It is idempotent and never blocks startup when the
-NIC is missing or `NET_ADMIN` is unavailable.
-
-Useful switches:
-
-```bash
-# skip all host network changes
-CAMERA_AUTO_NET=0 docker compose up -d
-
-# restore the default camera subnet address explicitly
-CAMERA_IFACE_MAC=88:ae:dd:02:d1:a8 docker compose up -d
+```text
+.
+├── README.md                    # project overview and documentation entry point
+├── configs/
+│   └── default.yaml             # camera, pipeline, RT, HMI, and data settings
+├── data/                        # runtime data: logs, snapshots, calibration, models (not committed)
+├── docker/                      # entrypoint, runtime supervisor, dev supervisor
+├── docs/
+│   ├── README.md                # documentation index, reading order, sync rules
+│   ├── architecture/
+│   │   └── README.md            # processes, threads, shared memory, fail-safe, topology
+│   ├── tech-stack/
+│   │   └── README.md            # hardware, versions, libraries, build stages
+│   ├── flows/
+│   │   ├── README.md            # flow folder index
+│   │   ├── runtime.md           # technical and end-to-end runtime flow with Mermaid
+│   │   └── development.md       # Python-to-C++ history, phase gates, current status
+│   └── guides/
+│       ├── README.md            # guide folder index
+│       ├── usage.md             # install, run, configure, tune, move, test, troubleshoot
+│       └── training.md          # S5 calibration and optional S8 YOLO OBB workflow
+├── docker-compose.yml           # runtime service, host network, volumes, health check
+├── docker-compose.dev.yml       # source mounts, watch, dev entrypoint
+├── Dockerfile                   # multi-stage base, cpp-build, dev, runtime images
+├── native/
+│   ├── CMakeLists.txt           # C++17 targets: pallet_core, rt_core, probe, native_tests
+│   ├── include/                 # contracts, config, camera, detect, geometry, logging, shared memory
+│   ├── src/                     # C++ runtime and library implementation
+│   └── tests/                   # native gtest: contract, decision, geometry
+├── scripts/
+│   ├── build.sh                 # docker compose build
+│   ├── export_image.sh          # gzip tar export with checksum
+│   ├── load_image.sh            # load portable tar
+│   ├── run.sh                   # start stack and wait for health
+│   ├── host_net_tuning.sh       # camera NIC and host tuning
+│   ├── cam_jitter.py            # camera link jitter and R0 gate
+│   └── soak_test.py             # long-run monitor and fault injection
+├── src/pallet_tilt/             # Python reference: camera, geometry, decision, RT app, HMI
+├── tests/                       # Python tests for config, geometry, contract, HMI, RT, soak
+├── spikes/                      # exploratory probes and measurements; not part of runtime
+└── requirements.lock.txt        # pinned runtime Python dependencies
 ```
 
-Remove the alias added by the container when it is no longer needed:
+`data/`, `*.tar.gz`, and local `.env` are deployment artifacts and are not
+meant to be committed. `spikes/` records exploratory work and does not define
+the runtime contract.
 
-```bash
-sudo ip addr del 172.16.2.10/24 dev enp88s0
-```
+## How to read the documentation
 
-If the entrypoint reports that no interface matches the MAC, it prints all
-interfaces with their MAC and operstate. Compare that list to
-`ip -br link` and update `CAMERA_IFACE_MAC` (the laptop development dongle is
-`00:e0:4c:68:12:97`, not the NUC).
+Start at [docs/README.md](docs/README.md), then follow the path that matches
+your task:
 
-## NUC11PAH host settings (Ubuntu)
+| If you need to... | Read |
+|---|---|
+| Understand the design, process model, and `FrameResult v1` contract | [docs/architecture/README.md](docs/architecture/README.md) |
+| Check versions, libraries, hardware, and image stages | [docs/tech-stack/README.md](docs/tech-stack/README.md) |
+| See the runtime data path and end-to-end frame flow | [docs/flows/README.md](docs/flows/README.md) and [docs/flows/runtime.md](docs/flows/runtime.md) |
+| See why the RT path moved from Python to C++ and which gates passed | [docs/flows/development.md](docs/flows/development.md) |
+| Install, run, probe, tune the host, or move the stack offline | [docs/guides/usage.md](docs/guides/usage.md) |
+| Calibrate geometry or prepare data for optional YOLO OBB training | [docs/guides/training.md](docs/guides/training.md) |
 
-- Dedicated camera NIC: Intel i225-V (`enp88s0`), 1000/2500 Mb/s link; Wi-Fi
-  (`wlo1`) carries LAN/HMI/SSH traffic.
-- Core assignment: HMI on cores `0-1`, RT capture/geometry on physical cores
-  `2-3` (`RT_CPU_CAPTURE=2`, `RT_CPU_GEOMETRY=3`), verify distinct physical
-  cores with `lscpu -e` and
-  `cat /sys/devices/system/cpu/cpu*/topology/thread_siblings_list`.
-- Host link tuning (Run from the repo root, as root):
-
-  ```bash
-  sudo bash scripts/host_net_tuning.sh --iface enp88s0 --apply
-  sudo bash scripts/host_net_tuning.sh --iface enp88s0 --check
-  ```
-
-  The tuning script sets MTU 9014, RX ring 4096, coalescing `rx-usecs=62`,
-  `net.core.rmem_max=4096000`, and the `performance` CPU governor where the
-  driver supports each knob. Unsupported knobs are reported as `SKIP`.
-- For packet size 8984 the camera and NIC must both use MTU 9014; if jumbo
-  frames are not configured end to end, keep the camera packet size at 1500.
-  See `scripts/cam_jitter.py --seconds 1800 --packet-size 8984 --gate` for the
-  R0 jitter gate.
-- Kernel isolation (optional for R4, after the functional gate): add
-  `isolcpus=managed_irq,2,3 nohz_full=2,3 rcu_nocbs=2,3 irqaffinity=0,1` to
-  `GRUB_CMDLINE_LINUX_DEFAULT`, run `sudo update-grub`, disable `irqbalance`,
-  and verify `/proc/cmdline` and
-  `/sys/devices/system/cpu/isolated` after reboot. Keep the camera IRQ and
-  housekeeping work on cores 0-1.
-- `chrony`/PTP: camera timestamps use the host clock; run `ptp4l`/`phc2sys`
-  on the host if hardware timestamping is required.
-
-## Commissioning values and config
-
-`configs/default.yaml` records the commissioning result from the development
-camera: auto target `110`, exposure range `200..38000 us`, gain limit `360`,
-profile `GainMinimum`; runtime locks are exposure `38000 us`, gain `238`, white
-balance `Off`. The geometry thresholds (`max_tilt_deg: 1.0`,
-`max_offset_px: 20.0`) are provisional until real pallet data calibration (S5).
-Keep runtime calibration values in `configs/` so a deployment moves without a
-rebuild.
-
-## Target OS
-
-Ubuntu 24.04 LTS native is the only supported target. Windows 11 with Docker
-Desktop/WSL2 (mirrored networking) is not a target (decision 2026-12-21); no
-Windows validation or host-networking notes apply.
-
-## Troubleshooting
-
-- Camera not enumerated: check `ip -br addr` for `172.16.2.10/24` on the camera
-  NIC, `ethtool enp88s0` for `Link detected: yes`, camera power, and that the
-  container has `network_mode: host`. Bridge networking cannot see GVCP
-  broadcasts.
-- `CAMERA_IFACE_MAC` mismatch: inspect the interface list printed by the
-  entrypoint and update the environment; the i225 MAC on this NUC is
-  `88:ae:dd:02:d1:a8`.
-- Port 8080 already in use: set `APP_PORT=8088` (or another free port) for both
-  the container environment and the URL you open.
-- Archive verification: `gzip -t pallet-tilt-1.0.0.tar.gz`, then `docker load -i`.
-- Remove a stale alias: `sudo ip addr del 172.16.2.10/24 dev enp88s0`.
-- Stop and remove containers: `docker compose down` (data in `data/` stays on
-  the bind mount).
+Every documentation folder has a README that explains its scope. Commands
+belong in the usage guide; the same detailed table is not copied into multiple
+files. When behavior, configuration, endpoints, dependencies, phases, or
+training rules change, update the canonical document and the root summary
+together. The sync table is maintained in [docs/README.md](docs/README.md).
