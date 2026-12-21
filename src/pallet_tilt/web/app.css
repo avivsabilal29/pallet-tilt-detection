@@ -42,7 +42,7 @@ button { cursor: pointer; }
   z-index: 20;
 }
 .brand { display: flex; align-items: center; gap: 15px; min-width: 250px; }
-.brand-mark { width: 48px; height: 48px; flex: 0 0 48px; }
+.brand-mark { width: 48px; height: 48px; flex: 0 0 48px; object-fit: contain; }
 .brand-divider { width: 1px; height: 36px; background: var(--line); }
 .brand h1 { margin: 0; font-size: 19px; letter-spacing: -.2px; font-weight: 700; white-space: nowrap; }
 .brand p { margin: 2px 0 0; color: var(--muted); font-size: 11px; white-space: nowrap; }
@@ -229,6 +229,8 @@ main { flex: 1; min-width: 0; padding: 22px 28px 28px; }
 .settings-toolbar-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .settings-toolbar-actions button { font-size: 11px; padding: 6px 10px; }
 #advanced-apply-btn { background: var(--yellow); border-color: var(--yellow); color: var(--yellow-ink); font-weight: 700; }
+#auto-calibration-btn { background: #16313c; border-color: #28586c; color: #9adcf4; }
+#auto-calibration-btn:disabled { opacity: .45; cursor: wait; }
 #settings-save-btn, #settings-resync-btn { color: var(--blue); border-color: #28485c; }
 .settings-state { min-height: 17px; color: var(--muted); font-size: 11px; margin-bottom: 10px; }
 .settings-state.ok { color: var(--green); }

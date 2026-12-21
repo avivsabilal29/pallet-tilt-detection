@@ -178,7 +178,7 @@ def configure_commissioning(camera, config: Config) -> dict:
 
 
 def apply_runtime_locks(camera, config: Config) -> dict:
-    """Kunci exposure, gain, dan white balance untuk start produksi."""
+    """Kunci exposure, gain, white balance, dan color untuk start produksi."""
     _apply_common(camera, config)
     locks = config.camera.runtime_locks
     camera.ExposureAuto.Value = "Off"
@@ -187,6 +187,33 @@ def apply_runtime_locks(camera, config: Config) -> dict:
         camera.BalanceWhiteAuto.Value = locks.white_balance
     except Exception:
         pass
+
+    # Light source preset untuk tone warna (Daylight6500K = cool/neutral)
+    try:
+        camera.LightSourceSelector.Value = locks.light_source
+    except Exception:
+        pass
+
+    # Gamma sRGB untuk kontras natural (sama seperti commissioning)
+    try:
+        camera.GammaEnable.Value = True
+        camera.GammaSelector.Value = "sRGB"
+    except Exception:
+        pass
+
+    # Saturation control — turun dari 1.0 agar warna tidak terlalu jenuh
+    if locks.saturation is not None and locks.saturation != 1.0:
+        for selector in ("Red", "Yellow", "Green", "Cyan", "Blue", "Magenta"):
+            try:
+                camera.ColorAdjustmentSaturationSelector.Value = selector
+                camera.ColorAdjustmentSaturation.Value = float(locks.saturation)
+            except Exception:
+                pass
+        try:
+            camera.ColorAdjustmentEnable.Value = True
+        except Exception:
+            pass
+
     camera.ExposureTimeAbs.Value = float(locks.exposure_us)
     camera.GainRaw.Value = int(locks.gain_raw)
     return read_settings(camera)

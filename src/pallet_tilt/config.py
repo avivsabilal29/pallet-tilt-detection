@@ -25,6 +25,7 @@ TRIGGER_MODES = frozenset({"On", "Off"})
 TRIGGER_SOURCES = frozenset({"Software", "Line1", "Line3", "Action1"})
 TRIGGER_ACTIVATIONS = frozenset({"RisingEdge", "FallingEdge", "AnyEdge", "LevelHigh", "LevelLow"})
 AUTO_PROFILES = frozenset({"GainMinimum", "ExposureMinimum"})
+LIGHT_SOURCE_PRESETS = frozenset({"Off", "Custom", "Daylight", "Tungsten", "Daylight6500K"})
 WHITE_BALANCE_MODES = frozenset({"Off", "Once", "Continuous"})
 
 
@@ -53,6 +54,8 @@ class RuntimeLocks:
     exposure_us: float
     gain_raw: int
     white_balance: str
+    light_source: str
+    saturation: float
 
 
 @dataclass(frozen=True)
@@ -237,8 +240,20 @@ def _parse_camera(raw: Any) -> CameraConfig:
         "camera.runtime_locks.white_balance",
         WHITE_BALANCE_MODES,
     )
+    light_source = _as_str(
+        _get(locks_raw, "light_source", "camera.runtime_locks"),
+        "camera.runtime_locks.light_source",
+        LIGHT_SOURCE_PRESETS,
+    )
+    saturation = _as_float(
+        _get(locks_raw, "saturation", "camera.runtime_locks"),
+        "camera.runtime_locks.saturation",
+    )
+    if not (0.0 <= saturation <= 2.0):
+        raise ConfigError("camera.runtime_locks.saturation harus 0..2")
     runtime_locks = RuntimeLocks(
-        exposure_us=exposure_us, gain_raw=gain_raw, white_balance=white_balance
+        exposure_us=exposure_us, gain_raw=gain_raw, white_balance=white_balance,
+        light_source=light_source, saturation=saturation,
     )
 
     return CameraConfig(

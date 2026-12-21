@@ -371,6 +371,40 @@ def test_events_endpoint_tails_bounded_log(tmp_path):
         assert client.get("/api/events", params={"max_bytes": 0}).status_code == 422
 
 
+def test_auto_calibration_runs_in_tuning_and_commits_default(tmp_path):
+    app, settings_path, _ = _make_app(tmp_path, generation=5)
+    responder = _Responder(settings_path, 5).start()
+    try:
+        with TestClient(app) as client:
+            live = client.post("/api/profiles/auto-calibrate", json={})
+            assert live.status_code == 409
+            assert client.post("/api/settings/mode", json={"mode": "tuning"}).status_code == 200
+            response = client.post("/api/profiles/auto-calibrate", json={"settle_s": 0.01})
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["auto_calibration"] is True
+            assert payload["saved_default"] is False
+            assert payload["mode"] == "tuning"
+            assert client.get("/api/profiles").json()["profiles"] == {}
+            keys = [
+                settings.spec_for(int(entry.field_id)).key
+                for request in responder.requests
+                for entry in request["entries"]
+            ]
+            assert "exposure_auto" in keys
+            assert "gain_auto" in keys
+            assert "balance_white_auto" in keys
+            commit = client.post("/api/profiles/auto-calibrate", json={"commit": True})
+            assert commit.status_code == 200, commit.text
+            assert commit.json()["active"]["profile_id"] == "default"
+            assert commit.json()["active"]["revision"] == 1
+            assert client.get("/api/profiles").json()["profiles"] == {"default": [1]}
+            again = client.post("/api/profiles/auto-calibrate", json={"commit": True})
+            assert again.status_code == 409
+    finally:
+        responder.stop()
+
+
 def test_profiles_save_list_load_revert_and_errors(tmp_path):
     app, settings_path, data_dir = _make_app(tmp_path, generation=5)
     store = app.state.ctx.get_profile_store()

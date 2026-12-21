@@ -207,7 +207,14 @@ controls are read-only and endpoints return 503.
 
 **Mode: Live** is the production mode. **Mode: Tuning** is a separate session
 mode with a banner; auto functions become editable, while saving profiles is
-disabled. Restarting `rt-core` or changing the snapshot generation resets the
+disabled. In Tuning, **Auto Calibration** temporarily enables the camera auto
+functions (`GainMinimum` profile and continuous auto exposure/gain/white
+balance), waits for settling, turns auto off, and freezes the live-safe values
+for the session. The UI then asks: "You used Auto Calibration. Do you want to
+save this to the default profile?" Yes commits the read-back as a new `default`
+revision via `POST /api/profiles/auto-calibrate` with `{"commit": true}`; No
+leaves the values temporary for the Tuning session. Restarting `rt-core` or
+changing the snapshot generation resets the
 HMI to `live`.
 
 The profile card saves current live read-back values under a profile id

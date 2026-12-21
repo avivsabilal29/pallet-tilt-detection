@@ -17,6 +17,8 @@ camera:
     exposure_us: 38000.0
     gain_raw: 238
     white_balance: "Off"
+    light_source: "Daylight6500K"
+    saturation: 0.75
 
 pipeline:
   roi_top: [0, 0, 1920, 1200]

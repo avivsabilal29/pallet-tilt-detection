@@ -121,7 +121,14 @@ left and renders controls on the right from the schema returned by
   read-only and tuning-only fields show their state.
 - **Mode: Live** is the production mode. **Mode: Tuning** shows a banner, enables
   tuning-only auto functions, and disables profile saving. Restarting `rt-core`
-  resets the mode to `live`.
+  resets the mode to `live`. In Tuning, **Auto Calibration** temporarily enables
+  `GainMinimum` auto exposure/gain/white balance, waits for the camera to settle,
+  freezes the live-safe read-back in Tuning, and offers an English confirmation:
+  **You used Auto Calibration. Do you want to save this to the default profile?**
+  Yes atomically saves the current read-back as a new `default` revision; No
+  keeps the values for the Tuning session only. The flow is exposed by
+  `POST /api/profiles/auto-calibrate`; `{"commit": true}` commits a pending
+  calibration after confirmation.
 - **Simpan Profil** saves the current live read-back as a revision under
   `data/camera/profiles/<id>/<revision>.yaml`; **Muat** applies a selected
   revision and moves `active.json` only after success; **Pulihkan last_good**

@@ -35,6 +35,8 @@ def test_load_default_config():
     assert cfg.camera.runtime_locks.exposure_us == 38000.0
     assert cfg.camera.runtime_locks.gain_raw == 238
     assert cfg.camera.runtime_locks.white_balance == "Off"
+    assert cfg.camera.runtime_locks.light_source == "Daylight6500K"
+    assert cfg.camera.runtime_locks.saturation == 0.75
     assert cfg.pipeline.roi_top == (0, 0, 1920, 1200)
     assert cfg.pipeline.roi_side == (0, 0, 1920, 1200)
     assert cfg.pipeline.max_tilt_deg == 1.0

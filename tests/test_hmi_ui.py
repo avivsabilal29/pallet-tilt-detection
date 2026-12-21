@@ -39,6 +39,7 @@ def test_index_serves_local_assets_and_required_pages(tmp_path):
         index = client.get("/")
         css = client.get("/assets/app.css")
         js = client.get("/assets/app.js")
+        logo = client.get("/assets/shell-logo.png")
     assert index.status_code == 200
     assert "text/html" in index.headers["content-type"]
     assert '<link rel="stylesheet" href="/assets/app.css">' in index.text
@@ -50,6 +51,10 @@ def test_index_serves_local_assets_and_required_pages(tmp_path):
     assert '<video id="settings-stream"' in index.text
     assert "text/css" in css.headers["content-type"]
     assert "application/javascript" in js.headers["content-type"]
+    assert logo.status_code == 200
+    assert "image/png" in logo.headers["content-type"]
+    assert "Industrial Pallet Stack Vision" in index.text
+    assert 'src="/assets/shell-logo.png"' in index.text
     assert "/api/settings/apply" in js.text
     assert "/api/settings/mode" in js.text
     assert "/api/profiles/save" in js.text
@@ -57,6 +62,9 @@ def test_index_serves_local_assets_and_required_pages(tmp_path):
     assert "/api/profiles/revert" in js.text
     assert 'profile_id: "default"' in js.text
     assert "profile-default-btn" in js.text
+    assert "/api/profiles/auto-calibrate" in js.text
+    assert "You used Auto Calibration. Do you want to save this to the default profile?" in js.text
+    assert "commit: true" in js.text
     assert "/api/events" in js.text
     assert "/capture" in js.text
     assert "/ws" in js.text
@@ -96,6 +104,7 @@ def test_settings_and_dashboard_contract_in_assets(tmp_path):
     assert 'id="profile-load-btn"' in html
     assert 'id="profile-revert-btn"' in html
     assert 'id="profile-default-btn"' in html
+    assert 'id="auto-calibration-btn"' in html
     assert 'id="profile-select"' in html
     assert "Preview Kamera" in html
     assert "Lensa Manual" in html

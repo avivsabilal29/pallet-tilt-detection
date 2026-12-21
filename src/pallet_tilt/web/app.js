@@ -452,6 +452,11 @@
     if (defaultButton) defaultButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable || !live;
     const applyButton = $("advanced-apply-btn");
     if (applyButton) applyButton.hidden = !state.manualPending || state.applying;
+    const autoButton = $("auto-calibration-btn");
+    if (autoButton) {
+      autoButton.hidden = live;
+      autoButton.disabled = state.applying || state.profileBusy || !state.settingsAvailable;
+    }
     const levelButtons = document.querySelectorAll(".level-btn");
     levelButtons.forEach((button) => button.classList.toggle("active", button.dataset.level === state.level));
   }
@@ -880,6 +885,50 @@
     });
   }
 
+  async function runAutoCalibration() {
+    if (state.applying || state.profileBusy || !state.settingsAvailable || state.mode !== "tuning") return;
+    if (!window.confirm("Run Auto Calibration now? Make sure the camera sees a stable scene/reference target.")) return;
+    state.applying = true;
+    state.manualPending = false;
+    showResync(false);
+    setSettingsState("Auto Calibration berjalan...", "busy");
+    updateSettingsButtons();
+    try {
+      const payload = await api("/api/profiles/auto-calibrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ settle_s: 3 }),
+      });
+      if (payload.values) state.values = payload.values;
+      state.applying = false;
+      await loadSettings();
+      refreshProfiles();
+      setSettingsState("Auto Calibration selesai · nilai diterapkan sementara di Mode Tuning.", "ok");
+      const saveDefault = window.confirm(
+        "You used Auto Calibration. Do you want to save this to the default profile?"
+      );
+      if (saveDefault) {
+        const saved = await api("/api/profiles/auto-calibrate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ commit: true }),
+        });
+        state.activeProfile = saved.active;
+        setText("profile-msg", `Default tersimpan: ${saved.active.profile_id} rev ${saved.active.revision}`);
+        setSettingsState("Auto Calibration tersimpan ke default profile.", "ok");
+        refreshProfiles();
+      } else {
+        setText("profile-msg", "Auto Calibration diterapkan untuk sesi Tuning ini saja (tidak disimpan).");
+      }
+    } catch (error) {
+      state.applying = false;
+      const message = error.status === 504 ? "Auto Calibration timeout — RT belum mengonfirmasi." : `Auto Calibration gagal: ${error.message}`;
+      setSettingsState(message, "error");
+      showResync(true);
+    }
+    updateSettingsButtons();
+  }
+
   async function toggleMode() {
     if (state.applying) return;
     const nextMode = state.mode === "live" ? "tuning" : "live";
@@ -936,6 +985,7 @@
     $("view-logs-btn")?.addEventListener("click", () => showPage("logs"));
     $("capture-btn")?.addEventListener("click", capturePhoto);
     $("mode-btn")?.addEventListener("click", toggleMode);
+    $("auto-calibration-btn")?.addEventListener("click", runAutoCalibration);
     $("profile-save-btn")?.addEventListener("click", saveProfile);
     $("profile-load-btn")?.addEventListener("click", loadProfile);
     $("profile-revert-btn")?.addEventListener("click", revertProfile);

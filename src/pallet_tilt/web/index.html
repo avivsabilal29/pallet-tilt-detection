@@ -10,15 +10,10 @@
 <div class="app">
   <header class="topbar">
     <div class="brand">
-      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
-        <rect x="7" y="40" width="50" height="9" rx="2" fill="#ffd21e"/>
-        <rect x="11" y="29" width="42" height="9" rx="2" fill="#d8e2ea" opacity=".82"/>
-        <rect x="16" y="18" width="32" height="9" rx="2" fill="#38a5ff" opacity=".9"/>
-        <path d="M10 49v7m14-7v7m16-7v7m14-7v7" stroke="#ffd21e" stroke-width="4" stroke-linecap="round"/>
-      </svg>
+      <img class="brand-mark" src="/assets/shell-logo.png" alt="Brand logo">
       <div class="brand-divider"></div>
       <div>
-        <h1>Pallet Stack Vision</h1>
+        <h1>Industrial Pallet Stack Vision</h1>
         <p>Alignment &amp; Tilt Detection</p>
       </div>
     </div>
@@ -232,6 +227,7 @@
                 <button type="button" class="level-btn" data-level="advanced">Advanced</button>
               </div>
               <div class="settings-toolbar-actions">
+                <button id="auto-calibration-btn" type="button" hidden>Auto Calibration</button>
                 <button id="advanced-apply-btn" type="button" hidden>Apply perubahan</button>
                 <button id="settings-revert-btn" type="button">Revert form</button>
                 <button id="settings-resync-btn" type="button" hidden>Resync</button>

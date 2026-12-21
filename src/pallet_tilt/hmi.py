@@ -79,6 +79,8 @@ class HmiContext:
     settings_state_lock: threading.Lock = field(default_factory=threading.Lock)
     settings_mode: str = "live"
     settings_generation: int = 0
+    auto_calibration_pending: bool = False
+    auto_calibration_generation: int = 0
     fps_tracker: FpsTracker = field(default_factory=FpsTracker)
     _profile_store: ProfileStore | None = field(default=None, repr=False)
 
@@ -270,6 +272,8 @@ def _sync_settings_mode(ctx: HmiContext, generation: int) -> str:
         if int(generation) != int(ctx.settings_generation):
             ctx.settings_generation = int(generation)
             ctx.settings_mode = "live"
+            ctx.auto_calibration_pending = False
+            ctx.auto_calibration_generation = 0
         return ctx.settings_mode
 
 
@@ -617,8 +621,13 @@ def create_app(
                 if int(generation) != int(ctx.settings_generation):
                     ctx.settings_generation = int(generation)
                     ctx.settings_mode = "live"
+                    ctx.auto_calibration_pending = False
+                    ctx.auto_calibration_generation = 0
                 ctx.settings_generation = int(generation)
                 ctx.settings_mode = requested
+                if requested != "tuning":
+                    ctx.auto_calibration_pending = False
+                    ctx.auto_calibration_generation = 0
             return JSONResponse(
                 status_code=200,
                 content={"ok": True, "mode": requested, "generation": int(generation)},
@@ -829,6 +838,232 @@ def create_app(
         finally:
             ctx.settings_lock.release()
 
+    @app.post("/api/profiles/auto-calibrate")
+    async def api_profiles_auto_calibrate(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "payload harus object"})
+        commit_only = bool(payload.get("commit", False))
+        save_default = bool(payload.get("save_default", False))
+        raw_settle = payload.get("settle_s", 3.0)
+        try:
+            settle_s = min(10.0, max(0.01, float(raw_settle)))
+        except (TypeError, ValueError):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "settle_s tidak valid"})
+        snapshot, _ = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "auto calibration busy"})
+        try:
+            snapshot, generation = _read_settings_snapshot(ctx)
+            if snapshot is None:
+                return _settings_unavailable()
+            mode = _sync_settings_mode(ctx, generation)
+            if mode != "tuning":
+                return JSONResponse(
+                    status_code=409,
+                    content={"ok": False, "error": "auto calibration requires tuning mode"},
+                )
+            store = ctx.get_profile_store()
+            meta = snapshot.get("meta", {})
+            camera = {
+                "serial": str(meta.get("device_serial", "")),
+                "model": str(meta.get("device_model", "")),
+            }
+            if commit_only:
+                if (
+                    not ctx.auto_calibration_pending
+                    or int(ctx.auto_calibration_generation) != int(generation)
+                ):
+                    return JSONResponse(
+                        status_code=409,
+                        content={"ok": False, "error": "tidak ada hasil auto calibration yang menunggu disimpan"},
+                    )
+                controls = _snapshot_controls(snapshot)
+                if not controls:
+                    return JSONResponse(
+                        status_code=422,
+                        content={"ok": False, "error": "snapshot tidak punya nilai produksi"},
+                    )
+                try:
+                    pointer = store.save_profile(
+                        "default",
+                        controls,
+                        camera,
+                        actor="auto_calibration",
+                        request_id=int(time.time_ns()),
+                        mode="tuning",
+                        readback=controls,
+                    )
+                except ProfileLockedError as exc:
+                    return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+                except ProfileValidationError as exc:
+                    return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+                except OSError as exc:
+                    return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+                ctx.auto_calibration_pending = False
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "ok": True,
+                        "saved_default": True,
+                        "active": pointer,
+                        "controls": controls,
+                        "values": _snapshot_values(snapshot),
+                        "mode": mode,
+                    },
+                )
+
+            old_controls = _snapshot_controls(snapshot)
+            auto_entries = [
+                settings.make_entry("auto_function_profile", "GainMinimum"),
+                settings.make_entry("exposure_auto", "Continuous"),
+                settings.make_entry("gain_auto", "Continuous"),
+                settings.make_entry("balance_white_auto", "Once"),
+            ]
+            off_entries = [
+                settings.make_entry("exposure_auto", "Off"),
+                settings.make_entry("gain_auto", "Off"),
+                settings.make_entry("balance_white_auto", "Off"),
+            ]
+            needs_rollback = False
+
+            def _auto_error(status: int | None, body: dict | None, message: str) -> JSONResponse:
+                content = dict(body or {})
+                content.setdefault("ok", False)
+                content.setdefault("error", message)
+                return JSONResponse(status_code=status or 500, content=content)
+
+            try:
+                with shm.SettingsControl(ctx.settings_path) as control:
+                    status, body = await _apply_chunks(
+                        control, generation, "tuning", auto_entries, ctx.settings_timeout_s
+                    )
+                    if status != 200:
+                        return _auto_error(status, body, "auto calibration failed to start auto")
+                    needs_rollback = True
+                    await asyncio.sleep(0.5)
+                    status, body = await _apply_chunks(
+                        control,
+                        generation,
+                        "tuning",
+                        [settings.make_entry("balance_white_auto", "Continuous")],
+                        ctx.settings_timeout_s,
+                    )
+                    if status != 200:
+                        return _auto_error(status, body, "auto calibration failed to start continuous WB")
+                    await asyncio.sleep(settle_s)
+                    status, body = await _apply_chunks(
+                        control, generation, "tuning", off_entries, ctx.settings_timeout_s
+                    )
+                    if status != 200:
+                        return _auto_error(status, body, "auto calibration failed to stop auto")
+                    latest, _ = _read_settings_snapshot(ctx)
+                    if latest is None:
+                        return _settings_unavailable()
+                    frozen = _snapshot_controls(latest)
+                    if frozen:
+                        frozen_entries = [
+                            settings.make_entry(
+                                item["key"], item["value"], item.get("selector", "none")
+                            )
+                            for item in frozen
+                        ]
+                        status, body = await _apply_chunks(
+                            control, generation, "tuning", frozen_entries, ctx.settings_timeout_s
+                        )
+                        if status != 200:
+                            return _auto_error(status, body, "auto calibration failed to freeze values")
+                    final_snapshot, _ = _read_settings_snapshot(ctx)
+                    if final_snapshot is None:
+                        return _settings_unavailable()
+                    final_controls = _snapshot_controls(final_snapshot)
+                    if not final_controls:
+                        return JSONResponse(
+                            status_code=422,
+                            content={"ok": False, "error": "snapshot tidak punya nilai produksi"},
+                        )
+                    if save_default:
+                        try:
+                            pointer = store.save_profile(
+                                "default",
+                                final_controls,
+                                camera,
+                                actor="auto_calibration",
+                                request_id=int(time.time_ns()),
+                                mode="tuning",
+                                readback=final_controls,
+                                old_values=old_controls,
+                            )
+                        except ProfileLockedError as exc:
+                            return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+                        except ProfileValidationError as exc:
+                            return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+                        except OSError as exc:
+                            return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+                        needs_rollback = False
+                        ctx.auto_calibration_pending = False
+                        return JSONResponse(
+                            status_code=200,
+                            content={
+                                "ok": True,
+                                "state": "applied",
+                                "auto_calibration": True,
+                                "saved_default": True,
+                                "mode": "tuning",
+                                "active": pointer,
+                                "controls": final_controls,
+                                "values": _snapshot_values(final_snapshot),
+                            },
+                        )
+                needs_rollback = False
+                ctx.auto_calibration_pending = True
+                ctx.auto_calibration_generation = int(generation)
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "ok": True,
+                        "state": "applied",
+                        "auto_calibration": True,
+                        "saved_default": False,
+                        "mode": "tuning",
+                        "controls": final_controls,
+                        "values": _snapshot_values(final_snapshot),
+                    },
+                )
+            finally:
+                if needs_rollback:
+                    try:
+                        with shm.SettingsControl(ctx.settings_path) as control:
+                            await _apply_chunks(
+                                control,
+                                generation,
+                                "tuning",
+                                off_entries,
+                                min(1.0, ctx.settings_timeout_s),
+                            )
+                            if old_controls:
+                                rollback_entries = [
+                                    settings.make_entry(
+                                        item["key"], item["value"], item.get("selector", "none")
+                                    )
+                                    for item in old_controls
+                                ]
+                                await _apply_chunks(
+                                    control,
+                                    generation,
+                                    "tuning",
+                                    rollback_entries,
+                                    min(1.0, ctx.settings_timeout_s),
+                                )
+                    except OSError:
+                        pass
+        finally:
+            ctx.settings_lock.release()
+
     @app.get("/api/events")
     async def api_events(
         limit: int = Query(default=100, ge=1, le=500),
@@ -856,7 +1091,7 @@ def create_app(
     async def assets(asset_path: str) -> FileResponse:
         root = WEB_DIR.resolve()
         suffix = Path(asset_path).suffix.lower()
-        if suffix not in {".css", ".js"} or "\\" in asset_path or asset_path.startswith("/"):
+        if suffix not in {".css", ".js", ".png"} or "\\" in asset_path or asset_path.startswith("/"):
             raise HTTPException(status_code=404, detail="asset not found")
         target = (root / asset_path).resolve()
         try:
@@ -865,7 +1100,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="asset not found") from exc
         if not target.is_file():
             raise HTTPException(status_code=404, detail="asset not found")
-        media_type = "text/css" if suffix == ".css" else "application/javascript"
+        media_type = {"css": "text/css", "js": "application/javascript", "png": "image/png"}[suffix.lstrip(".")]
         return FileResponse(target, media_type=media_type)
 
     @app.get("/status")
