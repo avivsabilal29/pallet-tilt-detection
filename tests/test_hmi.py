@@ -129,13 +129,15 @@ def test_home_page_has_video_element(tmp_path):
     app, _, _ = _make_app(tmp_path)
     with TestClient(app) as client:
         response = client.get("/")
+        js_response = client.get("/assets/app.js")
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
-    assert "<video" in response.text
-    assert "/ws" in response.text
+    assert '<video id="stream"' in response.text
     assert 'id="capture-btn"' in response.text
     assert "Capture photo" in response.text
-    assert "fetch('/capture'" in response.text
+    assert js_response.status_code == 200
+    assert "/ws" in js_response.text
+    assert "fetch('/capture'" in js_response.text
 
 
 def test_capture_without_rt_returns_503(tmp_path):

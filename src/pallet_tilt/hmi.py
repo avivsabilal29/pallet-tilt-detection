@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import struct
 import time
@@ -13,13 +14,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 
-from . import shm
+from . import settings, shm
 from .config import Config, load_config
+from .profile_store import ProfileLockedError, ProfileStore, ProfileStoreError, ProfileValidationError
 
 VERDICT_NAMES = {0: "OK", 1: "NG", 2: "NO_DETECTION", 3: "FAILSAFE"}
+WEB_DIR = Path(__file__).resolve().parent / "web"
 
 
 class FpsTracker:
@@ -65,17 +68,33 @@ class HmiContext:
     result_path: str | Path = shm.DEFAULT_RESULT_PATH
     preview_path: str | Path = shm.DEFAULT_PREVIEW_PATH
     capture_path: str | Path = shm.DEFAULT_CAPTURE_PATH
+    settings_path: str | Path = field(default_factory=shm.settings_path_from_env)
     capture_timeout_s: float = 2.5
+    settings_timeout_s: float = 2.5
     data_dir: str | Path | None = None
     frame_timeout_s: float = 5.0
     heartbeat_timeout_s: float = 5.0
     capture_lock: threading.Lock = field(default_factory=threading.Lock)
+    settings_lock: threading.Lock = field(default_factory=threading.Lock)
+    settings_state_lock: threading.Lock = field(default_factory=threading.Lock)
+    settings_mode: str = "live"
+    settings_generation: int = 0
     fps_tracker: FpsTracker = field(default_factory=FpsTracker)
+    _profile_store: ProfileStore | None = field(default=None, repr=False)
 
     def get_config(self) -> Config:
         if self.config is None:
             self.config = load_config(self.config_path)
         return self.config
+
+    def get_profile_store(self) -> ProfileStore:
+        if self._profile_store is None:
+            cfg = self.get_config()
+            base = Path(self.data_dir) if self.data_dir is not None else Path(cfg.data.dir)
+            self._profile_store = ProfileStore(
+                base / cfg.data.profile_dir, fps_cap=cfg.camera.fps_cap
+            )
+        return self._profile_store
 
 
 def _collect(ctx: HmiContext) -> dict:
@@ -145,6 +164,7 @@ def _status_dict(ctx: HmiContext) -> dict:
 
     fps = ctx.fps_tracker.update(seq, now_ns)
     health = data["health"] or {}
+    cfg = ctx.get_config()
     return {
         "tilt_deg": tilt_deg,
         "offset_px": offset_px,
@@ -163,7 +183,254 @@ def _status_dict(ctx: HmiContext) -> dict:
         "writer_dropped": health.get("writer_dropped"),
         "ring_depth": health.get("ring_depth"),
         "writer_queue": health.get("writer_queue"),
+        "thresholds": {
+            "max_tilt_deg": cfg.pipeline.max_tilt_deg,
+            "max_offset_px": cfg.pipeline.max_offset_px,
+        },
     }
+
+
+def _selector_name(selector_id: int) -> str:
+    try:
+        return settings.SELECTOR_NAMES[settings.SelectorId(int(selector_id))]
+    except (ValueError, KeyError):
+        return str(int(selector_id))
+
+
+def _entry_json(entry: shm.SettingsEntry) -> dict:
+    try:
+        spec = settings.spec_for(int(entry.field_id))
+        key = spec.key
+    except (KeyError, ValueError):
+        key = None
+    try:
+        value = settings.value_of(entry)
+    except (KeyError, ValueError):
+        value = None
+    return {
+        "key": key,
+        "field_id": int(entry.field_id),
+        "selector": _selector_name(int(entry.selector_id)),
+        "selector_id": int(entry.selector_id),
+        "value": value,
+        "error_code": int(entry.error_code),
+    }
+
+
+def _snapshot_values(snapshot: dict) -> dict[str, dict[str, object]]:
+    values: dict[str, dict[str, object]] = {}
+    for entry in snapshot.get("entries", []):
+        try:
+            spec = settings.spec_for(int(entry.field_id))
+            value = settings.value_of(entry)
+        except (KeyError, ValueError):
+            continue
+        bucket = values.setdefault(spec.key, {})
+        bucket[_selector_name(int(entry.selector_id))] = value
+    return values
+
+
+def _snapshot_controls(snapshot: dict) -> list[dict]:
+    controls: list[dict] = []
+    for entry in snapshot.get("entries", []):
+        try:
+            spec = settings.spec_for(int(entry.field_id))
+        except (KeyError, ValueError):
+            continue
+        if spec.risk != settings.RISK_LIVE_SAFE:
+            continue
+        controls.append(
+            {
+                "key": spec.key,
+                "selector": _selector_name(int(entry.selector_id)),
+                "value": settings.value_of(entry),
+            }
+        )
+    return controls
+
+
+def _read_settings_snapshot(ctx: HmiContext) -> tuple[dict | None, int]:
+    try:
+        with shm.SettingsControl(ctx.settings_path) as control:
+            snapshot = control.read_snapshot()
+            generation = int(control.generation())
+    except OSError:
+        return None, 0
+    if snapshot is None:
+        return None, 0
+    return snapshot, generation
+
+
+def _sync_settings_mode(ctx: HmiContext, generation: int) -> str:
+    with ctx.settings_state_lock:
+        if int(generation) != int(ctx.settings_generation):
+            ctx.settings_generation = int(generation)
+            ctx.settings_mode = "live"
+        return ctx.settings_mode
+
+
+def _settings_unavailable() -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content={"ok": False, "error": "RT settings snapshot unavailable"},
+    )
+
+
+def _parse_changes(
+    payload: object, mode: str, fps_cap: float
+) -> tuple[list[shm.SettingsEntry] | None, tuple[int, dict] | None]:
+    if not isinstance(payload, dict):
+        return None, (422, {"ok": False, "error": "payload harus object"})
+    changes = payload.get("changes")
+    if not isinstance(changes, list):
+        return None, (422, {"ok": False, "error": "changes harus berupa daftar"})
+    entries: list[shm.SettingsEntry] = []
+    seen: set[tuple[int, int]] = set()
+    for index, item in enumerate(changes):
+        if not isinstance(item, dict):
+            return None, (422, {"ok": False, "error": f"changes[{index}] harus object"})
+        key = item.get("key")
+        if not isinstance(key, str) or key not in settings.SCHEMA:
+            return None, (422, {"ok": False, "error": f"key tidak dikenal: {key!r}"})
+        selector = item.get("selector", "none")
+        if "value" not in item:
+            return None, (422, {"ok": False, "error": f"value wajib ada untuk {key}"})
+        try:
+            entry = settings.make_entry(key, item["value"], selector)
+        except (TypeError, ValueError) as exc:
+            return None, (422, {"ok": False, "error": f"{key}: {exc}"})
+        pair = (int(entry.field_id), int(entry.selector_id))
+        if pair in seen:
+            return None, (422, {"ok": False, "error": f"field duplikat: {key}"})
+        seen.add(pair)
+        entries.append(entry)
+    mode_id = settings.MODE_BY_NAME.get(mode, settings.MODE_LIVE)
+    result = settings.validate_batch(entries, mode_id, fps_cap=float(fps_cap))
+    if not result.ok:
+        return None, (
+            422,
+            {
+                "ok": False,
+                "error": result.message,
+                "error_code": int(result.error_code),
+                "field_id": int(result.field_id),
+                "selector_id": int(result.selector_id),
+            },
+        )
+    return entries, None
+
+
+async def _wait_settings_ack(
+    control: shm.SettingsControl, request_id: int, generation: int, timeout_s: float
+) -> dict | None:
+    deadline = time.monotonic() + float(timeout_s)
+    while True:
+        ack = control.read_ack(request_id, generation)
+        if ack is not None:
+            return {"kind": "ack", "ack": ack}
+        if int(control.generation()) != int(generation):
+            return {"kind": "generation"}
+        if time.monotonic() >= deadline:
+            return None
+        await asyncio.sleep(0.01)
+
+
+def _ack_response(ack: dict, request_id: int, generation: int) -> tuple[int, dict]:
+    state = int(ack["state"])
+    error_code = int(ack["error_code"])
+    entries = [_entry_json(entry) for entry in ack.get("entries", [])]
+    state_name = {
+        shm.SETTINGS_ACK_APPLIED: "applied",
+        shm.SETTINGS_ACK_REJECTED: "rejected",
+        shm.SETTINGS_ACK_FAILED: "failed",
+        shm.SETTINGS_ACK_PENDING: "pending",
+    }.get(state, "unknown")
+    body = {
+        "ok": state == shm.SETTINGS_ACK_APPLIED,
+        "state": state_name,
+        "request_id": int(request_id),
+        "generation": int(generation),
+        "error_code": error_code,
+        "entries": entries,
+    }
+    if state == shm.SETTINGS_ACK_APPLIED:
+        return 200, body
+    if error_code in (settings.ERR_GENERATION_MISMATCH, settings.ERR_CAMERA_NOT_READY):
+        return 503, body
+    return 422, body
+
+
+async def _apply_chunks(
+    control: shm.SettingsControl,
+    generation: int,
+    mode: str,
+    entries: list[shm.SettingsEntry],
+    timeout_s: float,
+) -> tuple[int | None, dict | None]:
+    merged: list[dict] = []
+    for offset in range(0, len(entries), settings.SETTINGS_MAX_APPLY_ENTRIES):
+        chunk = entries[offset : offset + settings.SETTINGS_MAX_APPLY_ENTRIES]
+        request_id = max(time.time_ns(), int(control.request_id()) + 1) & 0xFFFFFFFFFFFFFFFF
+        if request_id == 0:
+            request_id = 1
+        control.write_request(
+            request_id, generation, settings.MODE_BY_NAME.get(mode, settings.MODE_LIVE), chunk
+        )
+        outcome = await _wait_settings_ack(control, request_id, generation, timeout_s)
+        if outcome is None:
+            return 504, {"ok": False, "error": "settings apply timeout"}
+        if outcome["kind"] == "generation":
+            return 503, {"ok": False, "error": "RT restarted; resync required"}
+        status, body = _ack_response(outcome["ack"], request_id, generation)
+        if status != 200:
+            body["entries"] = merged + body.get("entries", [])
+            return status, body
+        merged.extend(body.get("entries", []))
+    return 200, {"ok": True, "state": "applied", "error_code": 0, "generation": int(generation), "entries": merged}
+
+
+async def _wait_settings_frames(ctx: HmiContext, seq_before: int, timeout_s: float = 0.8) -> int | None:
+    reader = shm.ShmResultReader(ctx.result_path)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        latest = reader.read()
+        if latest is not None and int(latest.seq) > seq_before:
+            return int(latest.seq)
+        await asyncio.sleep(0.02)
+    return None
+
+
+def _tail_events(
+    path: Path, limit: int, max_bytes: int
+) -> tuple[list[dict], bool, int]:
+    if not path.is_file():
+        return [], False, 0
+    size = path.stat().st_size
+    read_size = min(size, max_bytes)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(size - read_size)
+            raw = handle.read(read_size)
+    except OSError:
+        return [], read_size < size, 0
+    lines = raw.split(b"\n")
+    truncated = read_size < size
+    if truncated:
+        lines = lines[1:]
+    events: list[dict] = []
+    for line in reversed(lines):
+        if len(events) >= limit:
+            break
+        if not line.strip():
+            continue
+        try:
+            record = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(record, dict):
+            events.append(record)
+    events.reverse()
+    return events, truncated, len(raw)
 
 
 async def _wait_preview(path: str | Path, timeout_ms: float = 250.0) -> shm.PreviewFrame | None:
@@ -188,152 +455,7 @@ async def _fps_sampler(ctx: HmiContext) -> None:
         await asyncio.sleep(0.1)
 
 
-INDEX_HTML = """<!doctype html>
-<html lang="id">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pallet Tilt HMI</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
-  header { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: #1c1c1c; }
-  header h1 { font-size: 18px; margin: 0; }
-  #state-badge { padding: 2px 10px; border-radius: 10px; background: #555; font-size: 13px; }
-  #state-badge.RUNNING { background: #1b7f3a; }
-  #state-badge.DEGRADED { background: #b26a00; }
-  #state-badge.NO_DATA { background: #8a1f1f; }
-  main { padding: 16px; display: grid; gap: 12px; max-width: 1000px; }
-  #stream { width: 100%; max-width: 960px; aspect-ratio: 16 / 10; background: #000; border: 1px solid #333; }
-  .capture-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-  #capture-btn { padding: 8px 16px; border: 1px solid #444; border-radius: 6px; background: #1b7f3a; color: #fff; font-size: 14px; cursor: pointer; }
-  #capture-btn:hover:not(:disabled) { background: #229347; }
-  #capture-btn:disabled { opacity: 0.6; cursor: wait; }
-  #capture-msg { font-size: 13px; color: #bbb; overflow-wrap: anywhere; }
-  #capture-msg a { color: #7fc8ff; margin-left: 8px; }
-  pre { background: #1a1a1a; padding: 12px; border-radius: 6px; overflow: auto; font-size: 12px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Pallet Tilt HMI</h1>
-  <span id="state-badge">...</span>
-</header>
-<main>
-  <video id="stream" autoplay muted playsinline></video>
-  <canvas id="frame-buffer" width="960" height="600" hidden></canvas>
-  <pre id="status">memuat status...</pre>
-  <div class="capture-row">
-    <button id="capture-btn" type="button">Capture photo</button>
-    <span id="capture-msg">Belum ada capture.</span>
-  </div>
-  <p>Cadangan MJPEG: <a href="/mjpeg">/mjpeg</a> | Status JSON: <a href="/status">/status</a> | Health: <a href="/health">/health</a></p>
-</main>
-<script>
-(() => {
-  const video = document.getElementById('stream');
-  const canvas = document.getElementById('frame-buffer');
-  const ctx = canvas.getContext('2d');
-  const statusEl = document.getElementById('status');
-  const badge = document.getElementById('state-badge');
-  const captureBtn = document.getElementById('capture-btn');
-  const captureMsg = document.getElementById('capture-msg');
 
-  function ensureStream() {
-    if (!video.srcObject) {
-      try {
-        video.srcObject = canvas.captureStream(15);
-        video.play().catch(() => {});
-      } catch (err) {}
-    }
-  }
-
-  const ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/ws');
-  ws.binaryType = 'arraybuffer';
-  let pending = false;
-  let lastSeq = 0;
-  let received = 0;
-
-  function requestFrame() {
-    if (ws.readyState === WebSocket.OPEN && !pending) {
-      pending = true;
-      ws.send(new Uint8Array([0x6e]));
-    }
-  }
-
-  ws.onopen = () => {
-    requestFrame();
-    setInterval(requestFrame, 66);
-  };
-  ws.onclose = () => {
-    pending = false;
-    setTimeout(() => location.reload(), 2000);
-  };
-  ws.onmessage = async (ev) => {
-    pending = false;
-    const bytes = new Uint8Array(ev.data);
-    if (bytes.length <= 16) return;
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const seq = Number(dv.getBigUint64(0, false));
-    const ts = Number(dv.getBigUint64(8, false));
-    if (seq === lastSeq) return;
-    lastSeq = seq;
-    const blob = new Blob([bytes.slice(16)], { type: 'image/jpeg' });
-    try {
-      const bitmap = await createImageBitmap(blob);
-      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-      if (bitmap.close) bitmap.close();
-      ensureStream();
-      received += 1;
-    } catch (err) {}
-  };
-
-  async function refreshStatus() {
-    try {
-      const res = await fetch('/status');
-      const data = await res.json();
-      data.client_frames = received;
-      statusEl.textContent = JSON.stringify(data, null, 2);
-      badge.textContent = data.state || '?';
-      badge.className = data.state || '';
-    } catch (err) {
-      statusEl.textContent = 'status error: ' + err;
-    }
-  }
-
-  refreshStatus();
-  setInterval(refreshStatus, 1000);
-
-  captureBtn.addEventListener('click', async () => {
-    if (captureBtn.disabled) return;
-    captureBtn.disabled = true;
-    captureMsg.textContent = 'Capturing...';
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6000);
-    try {
-      const res = await fetch('/capture', { method: 'POST', signal: controller.signal });
-      let data = {};
-      try { data = await res.json(); } catch (err) {}
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || ('HTTP ' + res.status));
-      }
-      captureMsg.textContent = 'Saved: ' + data.filename;
-      const link = document.createElement('a');
-      link.href = data.url;
-      link.download = data.filename;
-      link.textContent = 'Download';
-      captureMsg.appendChild(link);
-    } catch (err) {
-      captureMsg.textContent = 'Capture failed: ' + (err.name === 'AbortError' ? 'timeout' : err.message);
-    } finally {
-      clearTimeout(timer);
-      captureBtn.disabled = false;
-    }
-  });
-})();
-</script>
-</body>
-</html>
-"""
 
 
 def _capture_dir(ctx: HmiContext) -> Path:
@@ -348,8 +470,10 @@ def create_app(
     result_path: str | Path | None = None,
     preview_path: str | Path | None = None,
     capture_path: str | Path | None = None,
+    settings_path: str | Path | None = None,
     data_dir: str | Path | None = None,
     capture_timeout_s: float = 2.5,
+    settings_timeout_s: float = 2.5,
     frame_timeout_s: float = 5.0,
     heartbeat_timeout_s: float = 5.0,
 ) -> FastAPI:
@@ -360,7 +484,9 @@ def create_app(
         result_path=result_path or shm.result_path_from_env(),
         preview_path=preview_path or shm.preview_path_from_env(),
         capture_path=capture_path or shm.capture_path_from_env(),
+        settings_path=settings_path or shm.settings_path_from_env(),
         capture_timeout_s=capture_timeout_s,
+        settings_timeout_s=settings_timeout_s,
         data_dir=data_dir,
         frame_timeout_s=frame_timeout_s,
         heartbeat_timeout_s=heartbeat_timeout_s,
@@ -382,8 +508,361 @@ def create_app(
     app.state.ctx = ctx
 
     @app.get("/", response_class=HTMLResponse)
-    async def home() -> HTMLResponse:
-        return HTMLResponse(INDEX_HTML)
+    async def home() -> FileResponse:
+        index = (WEB_DIR / "index.html").resolve()
+        if not index.is_file():
+            raise HTTPException(status_code=503, detail="HMI assets unavailable")
+        return FileResponse(index, media_type="text/html")
+
+    @app.get("/api/settings")
+    async def api_settings_get() -> JSONResponse:
+        ctx = app.state.ctx
+        snapshot, generation = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        mode = _sync_settings_mode(ctx, generation)
+        try:
+            active = ctx.get_profile_store().active_pointer()
+        except OSError:
+            active = None
+        meta = snapshot.get("meta", {})
+        return JSONResponse(
+            {
+                "ok": True,
+                "generation": int(generation),
+                "mode": mode,
+                "modes": ["live", "tuning"],
+                "schema": settings.schema_public(),
+                "values": _snapshot_values(snapshot),
+                "snapshot_seq": int(snapshot["seq"]),
+                "captured_at_ns": int(meta.get("captured_at_ns", 0)),
+                "device": {
+                    "model": meta.get("device_model", ""),
+                    "serial": meta.get("device_serial", ""),
+                    "firmware": meta.get("device_firmware", ""),
+                },
+                "active_profile": active,
+            }
+        )
+
+    @app.post("/api/settings/apply")
+    async def api_settings_apply(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "payload harus object"})
+        snapshot, _ = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(
+                status_code=409, content={"ok": False, "error": "settings apply already in progress"}
+            )
+        try:
+            snapshot, generation = _read_settings_snapshot(ctx)
+            if snapshot is None:
+                return _settings_unavailable()
+            mode = _sync_settings_mode(ctx, generation)
+            requested_mode = payload.get("mode")
+            if requested_mode is not None:
+                if requested_mode not in ("live", "tuning"):
+                    return JSONResponse(
+                        status_code=422, content={"ok": False, "error": "mode tidak dikenal"}
+                    )
+                if requested_mode != mode:
+                    return JSONResponse(
+                        status_code=409,
+                        content={"ok": False, "error": "mode harus diubah lewat /api/settings/mode"},
+                    )
+            entries, error = _parse_changes(payload, mode, ctx.get_config().camera.fps_cap)
+            if error is not None:
+                return JSONResponse(status_code=error[0], content=error[1])
+            with shm.SettingsControl(ctx.settings_path) as control:
+                status, body = await _apply_chunks(
+                    control, generation, mode, entries or [], ctx.settings_timeout_s
+                )
+            if body is None:
+                body = {"ok": False, "error": "settings apply failed"}
+            body["mode"] = mode
+            if status == 200:
+                latest, _ = _read_settings_snapshot(ctx)
+                if latest is not None:
+                    body["snapshot_seq"] = int(latest["seq"])
+                    body["values"] = _snapshot_values(latest)
+            return JSONResponse(status_code=status or 500, content=body)
+        finally:
+            ctx.settings_lock.release()
+
+    @app.post("/api/settings/mode")
+    async def api_settings_mode(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "payload harus object"})
+        requested = payload.get("mode")
+        if requested not in ("live", "tuning"):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "mode harus live atau tuning"})
+        snapshot, _ = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "settings busy"})
+        try:
+            snapshot, generation = _read_settings_snapshot(ctx)
+            if snapshot is None:
+                return _settings_unavailable()
+            with ctx.settings_state_lock:
+                if int(generation) != int(ctx.settings_generation):
+                    ctx.settings_generation = int(generation)
+                    ctx.settings_mode = "live"
+                ctx.settings_generation = int(generation)
+                ctx.settings_mode = requested
+            return JSONResponse(
+                status_code=200,
+                content={"ok": True, "mode": requested, "generation": int(generation)},
+            )
+        finally:
+            ctx.settings_lock.release()
+
+    @app.get("/api/profiles")
+    async def api_profiles_list() -> JSONResponse:
+        ctx = app.state.ctx
+        try:
+            listing = ctx.get_profile_store().list_profiles()
+        except OSError as exc:
+            return JSONResponse(
+                status_code=503, content={"ok": False, "error": f"profile store unavailable: {exc}"}
+            )
+        return JSONResponse(status_code=200, content={"ok": True, **listing})
+
+    @app.post("/api/profiles/save")
+    async def api_profiles_save(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        if not isinstance(payload, dict):
+            payload = {}
+        profile_id = payload.get("profile_id", "production")
+        snapshot, _ = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "profile save busy"})
+        try:
+            snapshot, generation = _read_settings_snapshot(ctx)
+            if snapshot is None:
+                return _settings_unavailable()
+            mode = _sync_settings_mode(ctx, generation)
+            if mode != "live":
+                return JSONResponse(
+                    status_code=409,
+                    content={"ok": False, "error": "profile save disabled in tuning mode"},
+                )
+            controls = _snapshot_controls(snapshot)
+            if not controls:
+                return JSONResponse(
+                    status_code=422, content={"ok": False, "error": "snapshot tidak punya nilai produksi"}
+                )
+            meta = snapshot.get("meta", {})
+            camera = {
+                "serial": str(meta.get("device_serial", "")),
+                "model": str(meta.get("device_model", "")),
+            }
+            store = ctx.get_profile_store()
+            try:
+                pointer = store.save_profile(
+                    profile_id,
+                    controls,
+                    camera,
+                    actor="hmi",
+                    request_id=int(time.time_ns()),
+                    mode="live",
+                    readback=controls,
+                )
+            except ProfileLockedError as exc:
+                return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+            except ProfileValidationError as exc:
+                return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+            except OSError as exc:
+                return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+            return JSONResponse(
+                status_code=201,
+                content={
+                    "ok": True,
+                    "active": pointer,
+                    "controls": controls,
+                },
+            )
+        finally:
+            ctx.settings_lock.release()
+
+    @app.post("/api/profiles/load")
+    async def api_profiles_load(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        if not isinstance(payload, dict):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "payload harus object"})
+        profile_id = payload.get("profile_id")
+        if not isinstance(profile_id, str) or not profile_id:
+            return JSONResponse(status_code=422, content={"ok": False, "error": "profile_id wajib ada"})
+        revision = payload.get("revision")
+        if revision is not None and (isinstance(revision, bool) or not isinstance(revision, int) or revision < 1):
+            return JSONResponse(status_code=422, content={"ok": False, "error": "revision tidak valid"})
+        snapshot, _ = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "profile load busy"})
+        try:
+            snapshot, generation = _read_settings_snapshot(ctx)
+            if snapshot is None:
+                return _settings_unavailable()
+            mode = _sync_settings_mode(ctx, generation)
+            if mode != "live":
+                return JSONResponse(
+                    status_code=409, content={"ok": False, "error": "profile load disabled in tuning mode"}
+                )
+            store = ctx.get_profile_store()
+            try:
+                profile = store.load_profile(profile_id, revision)
+            except ProfileLockedError as exc:
+                return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+            except ProfileValidationError as exc:
+                text = str(exc).lower()
+                status = 404 if "tidak ada" in text else 422
+                return JSONResponse(status_code=status, content={"ok": False, "error": str(exc)})
+            meta = snapshot.get("meta", {})
+            serial = str(meta.get("device_serial", ""))
+            model = str(meta.get("device_model", ""))
+            if profile["camera"]["serial"] != serial or profile["camera"]["model"] != model:
+                return JSONResponse(
+                    status_code=422, content={"ok": False, "error": "serial atau model kamera tidak cocok"}
+                )
+            try:
+                entries = [
+                    settings.make_entry(item["key"], item["value"], item.get("selector", "none"))
+                    for item in profile["controls"]
+                ]
+            except (KeyError, TypeError, ValueError) as exc:
+                return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+            with shm.SettingsControl(ctx.settings_path) as control:
+                status, body = await _apply_chunks(
+                    control, generation, "live", entries, ctx.settings_timeout_s
+                )
+            if body is None:
+                body = {"ok": False, "error": "profile apply failed"}
+            if status == 200:
+                try:
+                    pointer = store.activate_profile(
+                        profile["profile_id"],
+                        profile["revision"],
+                        actor="hmi",
+                        request_id=int(time.time_ns()),
+                        mode="live",
+                    )
+                except ProfileLockedError as exc:
+                    return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+                except ProfileValidationError as exc:
+                    return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+                except OSError as exc:
+                    return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+                body["active"] = pointer
+                body["profile_id"] = profile["profile_id"]
+                body["revision"] = profile["revision"]
+                latest, _ = _read_settings_snapshot(ctx)
+                if latest is not None:
+                    body["values"] = _snapshot_values(latest)
+                return JSONResponse(status_code=200, content=body)
+            if status == 422:
+                try:
+                    current = store.resolve_for_camera(serial, model)
+                    if current.profile is not None:
+                        rollback_entries = [
+                            settings.make_entry(
+                                item["key"], item["value"], item.get("selector", "none")
+                            )
+                            for item in current.profile["controls"]
+                        ]
+                        with shm.SettingsControl(ctx.settings_path) as control:
+                            rollback_status, _ = await _apply_chunks(
+                                control,
+                                generation,
+                                "live",
+                                rollback_entries,
+                                min(1.0, ctx.settings_timeout_s),
+                            )
+                        body["rollback"] = "ok" if rollback_status == 200 else "failed"
+                    else:
+                        body["rollback"] = "unavailable"
+                except (OSError, ProfileStoreError, ProfileValidationError):
+                    body["rollback"] = "failed"
+            return JSONResponse(status_code=status or 500, content=body)
+        finally:
+            ctx.settings_lock.release()
+
+    @app.post("/api/profiles/revert")
+    async def api_profiles_revert(payload: dict | None = None) -> JSONResponse:
+        ctx = app.state.ctx
+        snapshot, generation = _read_settings_snapshot(ctx)
+        if snapshot is None:
+            return _settings_unavailable()
+        mode = _sync_settings_mode(ctx, generation)
+        if mode != "live":
+            return JSONResponse(status_code=409, content={"ok": False, "error": "revert disabled in tuning mode"})
+        if not ctx.settings_lock.acquire(blocking=False):
+            return JSONResponse(status_code=409, content={"ok": False, "error": "profile revert busy"})
+        try:
+            store = ctx.get_profile_store()
+            try:
+                pointer = store.revert(
+                    actor="hmi",
+                    request_id=int(time.time_ns()),
+                    mode="live",
+                    duration_ms=None,
+                )
+            except ProfileLockedError as exc:
+                return JSONResponse(status_code=409, content={"ok": False, "error": str(exc)})
+            except ProfileValidationError as exc:
+                return JSONResponse(status_code=422, content={"ok": False, "error": str(exc)})
+            except OSError as exc:
+                return JSONResponse(status_code=503, content={"ok": False, "error": str(exc)})
+            return JSONResponse(status_code=200, content={"ok": True, "active": pointer})
+        finally:
+            ctx.settings_lock.release()
+
+    @app.get("/api/events")
+    async def api_events(
+        limit: int = Query(default=100, ge=1, le=500),
+        max_bytes: int = Query(default=262144, ge=1, le=1048576),
+    ) -> JSONResponse:
+        ctx = app.state.ctx
+        cfg = ctx.get_config()
+        base = Path(ctx.data_dir) if ctx.data_dir is not None else Path(cfg.data.dir)
+        path = base / cfg.data.log_file
+        events, truncated, read_bytes = _tail_events(path, limit, max_bytes)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "ok": True,
+                "events": events,
+                "count": len(events),
+                "limit": limit,
+                "max_bytes": max_bytes,
+                "bytes_read": read_bytes,
+                "truncated": truncated,
+            },
+        )
+
+    @app.get("/assets/{asset_path:path}")
+    async def assets(asset_path: str) -> FileResponse:
+        root = WEB_DIR.resolve()
+        suffix = Path(asset_path).suffix.lower()
+        if suffix not in {".css", ".js"} or "\\" in asset_path or asset_path.startswith("/"):
+            raise HTTPException(status_code=404, detail="asset not found")
+        target = (root / asset_path).resolve()
+        try:
+            target.relative_to(root)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail="asset not found") from exc
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="asset not found")
+        media_type = "text/css" if suffix == ".css" else "application/javascript"
+        return FileResponse(target, media_type=media_type)
 
     @app.get("/status")
     async def status() -> dict:

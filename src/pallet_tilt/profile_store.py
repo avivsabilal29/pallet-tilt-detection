@@ -521,6 +521,61 @@ class ProfileStore:
             self._append_audit(record)
             return dict(pointer)
 
+    def activate_profile(
+        self,
+        profile_id: str,
+        revision: int | None = None,
+        *,
+        actor: str = "hmi",
+        request_id: int | None = None,
+        mode: str = "live",
+        duration_ms: float | None = None,
+    ) -> dict[str, Any]:
+        """Jadikan profil yang sudah ada sebagai pointer aktif tanpa membuat revisi baru."""
+        with self.lock():
+            profile = self.load_profile(profile_id, revision)
+            pid = profile["profile_id"]
+            rev = profile["revision"]
+            path = self._profile_path(pid, rev)
+            raw = path.read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+            root = self._read_active_root() or {}
+            old_active = root.get("active") if isinstance(root.get("active"), Mapping) else None
+            old_values = self._load_old_values()
+            applied_at = self._clock()
+            pointer = {
+                "profile_id": pid,
+                "revision": rev,
+                "sha256": digest,
+                "applied_at": applied_at,
+            }
+            new_root = {
+                "schema_version": ACTIVE_SCHEMA_VERSION,
+                "active": pointer,
+                "last_good": dict(old_active) if isinstance(old_active, Mapping) else None,
+            }
+            self._write_active_root(new_root)
+            self._append_audit(
+                {
+                    "timestamp": applied_at,
+                    "action": "load",
+                    "actor": actor,
+                    "request_id": request_id,
+                    "mode": mode,
+                    "serial": profile["camera"]["serial"],
+                    "profile_id": pid,
+                    "revision": rev,
+                    "sha256": digest,
+                    "old_values": old_values,
+                    "new_values": profile["controls"],
+                    "readback": profile["controls"],
+                    "result": "ok",
+                    "error": None,
+                    "duration_ms": duration_ms,
+                }
+            )
+            return dict(pointer)
+
     def revert(
         self,
         *,

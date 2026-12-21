@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pallet Tilt HMI</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="7" y="40" width="50" height="9" rx="2" fill="#ffd21e"/>
+        <rect x="11" y="29" width="42" height="9" rx="2" fill="#d8e2ea" opacity=".82"/>
+        <rect x="16" y="18" width="32" height="9" rx="2" fill="#38a5ff" opacity=".9"/>
+        <path d="M10 49v7m14-7v7m16-7v7m14-7v7" stroke="#ffd21e" stroke-width="4" stroke-linecap="round"/>
+      </svg>
+      <div class="brand-divider"></div>
+      <div>
+        <h1>Pallet Stack Vision</h1>
+        <p>Alignment &amp; Tilt Detection</p>
+      </div>
+    </div>
+    <div class="online" id="system-online">
+      <span class="dot" id="online-dot"></span>
+      <div>
+        <span id="online-label">System Offline</span>
+        <small id="online-detail">Menunggu RT</small>
+      </div>
+    </div>
+    <div class="top-meta top-time">
+      <span class="meta-icon" aria-hidden="true">◷</span>
+      <div><span id="clock-date">--</span><br><small id="clock-zone">UTC+7</small></div>
+    </div>
+    <div class="top-meta plant">
+      <span class="meta-icon" aria-hidden="true">▥</span>
+      <div>Line 1<br><small>Pallet Stack</small></div>
+    </div>
+    <button class="top-action" id="top-settings-btn" type="button" title="Settings" aria-label="Buka Settings">⚙</button>
+  </header>
+
+  <div class="layout">
+    <nav class="sidebar" aria-label="Navigasi utama">
+      <button class="nav-btn active" type="button" data-page="dashboard"><span class="nav-icon" aria-hidden="true">▦</span>Dashboard</button>
+      <button class="nav-btn" type="button" data-page="logs"><span class="nav-icon" aria-hidden="true">▤</span>Logs</button>
+      <button class="nav-btn" type="button" data-page="settings"><span class="nav-icon" aria-hidden="true">⚙</span>Settings</button>
+      <button class="nav-btn" type="button" data-page="about"><span class="nav-icon" aria-hidden="true">ⓘ</span>About</button>
+      <div class="sidebar-foot">VISION MONITORING<br>Pallet Tilt HMI · v1.0.0</div>
+    </nav>
+
+    <main>
+      <section class="page active" id="dashboard" aria-labelledby="dashboard-title">
+        <div class="page-head">
+          <div>
+            <h2 id="dashboard-title">Dashboard Overview</h2>
+            <p>Live pallet stack condition and system performance.</p>
+          </div>
+          <span class="pill" id="live-pill">● LIVE MONITORING</span>
+        </div>
+        <div class="dashboard-grid">
+          <section class="panel feed-panel">
+            <div class="panel-head">
+              <h3>◈ &nbsp;Side View Camera</h3>
+              <div class="feed-actions">
+                <span id="feed-meta">-- FPS</span>
+                <button id="capture-btn" type="button">Capture photo</button>
+              </div>
+            </div>
+            <div class="camera-view" id="feed-wrap">
+              <video id="stream" autoplay muted playsinline></video>
+              <canvas id="frame-buffer" width="960" height="600" hidden></canvas>
+              <div class="view-placeholder" id="feed-placeholder">Menunggu frame kamera...</div>
+              <span class="angle-tag" id="angle-tag">--</span>
+              <span class="cam-tag" id="cam-tag">CAM · --</span>
+              <span class="camera-caption">LIVE PREVIEW &nbsp;|&nbsp; PALET STACK</span>
+            </div>
+            <div class="capture-row">
+              <span id="capture-msg">Belum ada capture.</span>
+            </div>
+          </section>
+          <section class="panel verdict-panel">
+            <div class="status-card" id="status-card">
+              <div class="status-main">
+                <div class="check-ring" id="verdict-ring">?</div>
+                <div><strong id="verdict-label">NO DATA</strong><small id="verdict-sub">Menunggu status</small></div>
+              </div>
+            </div>
+            <div class="metrics">
+              <div class="metric">
+                <span class="metric-icon" aria-hidden="true">△</span>
+                <div><label>Tilt Angle</label><strong id="metric-tilt">--</strong></div>
+                <span class="limit" id="limit-tilt">● --</span>
+              </div>
+              <div class="metric">
+                <span class="metric-icon" aria-hidden="true">↔</span>
+                <div><label>Horizontal Offset</label><strong id="metric-offset-x">--</strong></div>
+                <span class="limit" id="limit-offset">● --</span>
+              </div>
+              <div class="metric">
+                <span class="metric-icon" aria-hidden="true">↕</span>
+                <div><label>Vertical Offset</label><strong id="metric-offset-y">--</strong></div>
+                <span class="limit" id="limit-offset-y">● --</span>
+              </div>
+            </div>
+          </section>
+        </div>
+        <div class="bottom-grid">
+          <section class="panel chart-panel">
+            <div class="chart-title">
+              Trend Monitoring
+              <span class="legend">
+                <span><i style="background:#ffd21e"></i>Tilt</span>
+                <span><i style="background:#38a5ff"></i>H.Offset</span>
+                <span><i style="background:#e94b55"></i>V.Offset</span>
+              </span>
+            </div>
+            <div class="chart-wrap">
+              <canvas id="trend-chart" height="140"></canvas>
+            </div>
+          </section>
+          <section class="panel events-panel">
+            <div class="panel-head">
+              <h3>◷ &nbsp;Recent Events</h3>
+              <button class="link-btn" id="view-logs-btn" type="button">View All →</button>
+            </div>
+            <div class="events" id="recent-events">
+              <div class="empty-row">Belum ada event.</div>
+            </div>
+          </section>
+          <section class="panel system-panel">
+            <div class="panel-head"><h3>⌁ &nbsp;System Status</h3><span id="sys-state">--</span></div>
+            <div class="system">
+              <div class="sys-row"><span>Camera</span><b id="sys-camera">--</b></div>
+              <div class="sys-row"><span>Processing</span><b id="sys-processing">--</b></div>
+              <div class="sys-row"><span>FPS</span><b id="sys-fps">--</b></div>
+              <div class="sys-row"><span>Latency</span><b id="sys-latency">--</b></div>
+              <div class="sys-row"><span>Frame Age</span><b id="sys-age">--</b></div>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <section class="page" id="logs" aria-labelledby="logs-title">
+        <div class="page-head">
+          <div>
+            <h2 id="logs-title">Detection Logs</h2>
+            <p>History of pallet alignment checks and system events.</p>
+          </div>
+          <span class="pill">LATEST EVENTS</span>
+        </div>
+        <section class="panel content-panel">
+          <div class="panel-head flush-head">
+            <h3>Event History</h3>
+            <span id="logs-meta">--</span>
+          </div>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>Timestamp</th>
+                  <th>Result</th>
+                  <th>Tilt Angle</th>
+                  <th>Offset X</th>
+                  <th>Offset Y</th>
+                  <th>Reason</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody id="logs-body">
+                <tr><td colspan="7" class="empty-row">Belum ada log.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section class="page" id="settings" aria-labelledby="settings-title">
+        <div class="page-head">
+          <div>
+            <h2 id="settings-title">Camera Settings</h2>
+            <p>Real-time camera controls with live preview and saved profiles.</p>
+          </div>
+          <button class="pill pill-btn" id="mode-btn" type="button">Mode: Live</button>
+        </div>
+        <div class="tuning-banner" id="tuning-banner" hidden>
+          Mode Tuning aktif. Perubahan auto exposure, auto gain, atau auto white balance hanya untuk sesi ini dan tidak boleh disimpan ke profil produksi.
+        </div>
+        <div class="settings-grid">
+          <div class="settings-preview-col">
+            <section class="panel preview-panel">
+              <div class="panel-head">
+                <h3>Preview Kamera</h3>
+                <span id="settings-preview-seq">seq --</span>
+              </div>
+              <div class="camera-view settings-view" id="settings-preview-wrap">
+                <video id="settings-stream" autoplay muted playsinline></video>
+                <div class="view-placeholder" id="settings-preview-placeholder">Menunggu frame kamera...</div>
+                <span class="cam-tag" id="settings-cam-tag">CAM · --</span>
+              </div>
+            </section>
+            <section class="panel profile-panel">
+              <div class="panel-head"><h3>Profil Kamera</h3><span id="active-profile-label">--</span></div>
+              <div class="profile-body">
+                <label class="field-label" for="profile-id-input">Profile ID</label>
+                <input id="profile-id-input" type="text" value="production" maxlength="63" autocomplete="off">
+                <div class="profile-actions">
+                  <button id="profile-save-btn" type="button">Simpan Profil</button>
+                  <button id="profile-revert-btn" type="button">Pulihkan last_good</button>
+                </div>
+                <label class="field-label" for="profile-select">Muat Profil</label>
+                <div class="profile-load-row">
+                  <select id="profile-select"></select>
+                  <button id="profile-load-btn" type="button">Muat</button>
+                </div>
+                <span id="profile-msg">Belum ada perubahan profil.</span>
+              </div>
+            </section>
+            <section class="panel lens-panel">
+              <div class="panel-head"><h3>Lensa Manual</h3><span>Info</span></div>
+              <p class="muted" id="lens-note">Fokus, aperture, iris, dan zoom tidak tersedia sebagai node kamera. Atur lensa secara manual.</p>
+            </section>
+          </div>
+          <div class="settings-control-col">
+            <div class="settings-readonly-banner" id="settings-readonly-banner" hidden>
+              Kontrol settings sedang read-only karena RT atau mailbox settings tidak tersedia. Capture tetap dapat dipakai.
+            </div>
+            <div class="settings-toolbar">
+              <div class="level-tabs" role="tablist" aria-label="Level setting">
+                <button type="button" class="level-btn active" data-level="default">Default</button>
+                <button type="button" class="level-btn" data-level="advanced">Advanced</button>
+              </div>
+              <div class="settings-toolbar-actions">
+                <button id="advanced-apply-btn" type="button" hidden>Apply perubahan</button>
+                <button id="settings-revert-btn" type="button">Revert form</button>
+                <button id="settings-resync-btn" type="button" hidden>Resync</button>
+              </div>
+            </div>
+            <div class="settings-state" id="settings-state">Sinkronisasi...</div>
+            <div id="settings-groups" class="settings-groups"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="about" aria-labelledby="about-title">
+        <div class="page-head">
+          <div>
+            <h2 id="about-title">About System</h2>
+            <p>Pallet stack alignment and tilt detection.</p>
+          </div>
+          <span class="pill">SYSTEM INFO</span>
+        </div>
+        <section class="panel content-panel about-panel">
+          <div class="about-mark" aria-hidden="true">▦</div>
+          <h2>Pallet Tilt HMI</h2>
+          <p class="muted">Interface monitoring untuk keselarasan dan kemiringan tumpukan pallet. Dashboard menampilkan preview kamera, hasil geometri, tren, event, dan status sistem.</p>
+          <p class="muted"><b>Technology:</b> Python · FastAPI · pypylon · OpenCV · NumPy · C++ rt-core</p>
+          <p class="muted"><b>Interface:</b> Single-camera monitoring · Local HMI · Dark industrial theme</p>
+          <p class="muted"><b>Mode:</b> Live safe apply untuk streaming realtime; mode Tuning terpisah untuk auto function.</p>
+        </section>
+      </section>
+    </main>
+  </div>
+</div>
+<script src="/assets/app.js" defer></script>
+</body>
+</html>
